@@ -120,6 +120,9 @@ impl Extension for Java {
             GradleLsServer::SERVER_ID => self
                 .gradle_ls_server
                 .label_for_completion(language_server_id, completion),
+            IntellijServer::SERVER_ID => self
+                .intellij_server
+                .label_for_completion(language_server_id, completion),
             _ => None,
         }
     }

@@ -5,7 +5,8 @@ use proxy_common::{
     zed_file_uri,
 };
 use zed_extension_api::{
-    self as zed, LanguageServerId, Os, Worktree, current_platform,
+    self as zed, CodeLabel, CodeLabelSpan, LanguageServerId, Os, Worktree, current_platform,
+    lsp::{Completion, CompletionKind},
     serde_json::{Map, Value, json},
     settings::LspSettings,
 };
@@ -169,6 +170,65 @@ impl LanguageServer for IntellijServer {
         let settings = lsp_settings(language_server_id, worktree);
         Ok(Some(intellij_config::workspace_configuration(settings)))
     }
+
+    /// The server puts IntelliJ's lookup presentation into `labelDetails`:
+    /// the tail text (` (java.util)`, `(String name)`) in `detail` and the
+    /// type text (`List<Customer>`) in `description`. Zed's fallback label
+    /// drops the tail, so imports of same-named classes look identical.
+    fn label_for_completion(
+        &self,
+        _language_server_id: &LanguageServerId,
+        completion: Completion,
+    ) -> Option<CodeLabel> {
+        let details = completion.label_details.as_ref();
+        Some(completion_label(
+            &completion.label,
+            details.and_then(|details| details.detail.as_deref()),
+            details.and_then(|details| details.description.as_deref()),
+            completion.kind,
+        ))
+    }
+}
+
+/// `<label><tail> <type>`, filtered on the label alone.
+fn completion_label(
+    label: &str,
+    tail: Option<&str>,
+    type_text: Option<&str>,
+    kind: Option<CompletionKind>,
+) -> CodeLabel {
+    let mut spans = vec![CodeLabelSpan::literal(label, highlight_for(kind))];
+    if let Some(tail) = tail.filter(|tail| !tail.is_empty()) {
+        spans.push(CodeLabelSpan::literal(tail, None));
+    }
+    if let Some(type_text) = type_text.filter(|text| !text.is_empty()) {
+        spans.push(CodeLabelSpan::literal(" ", None));
+        spans.push(CodeLabelSpan::literal(type_text, Some("type".into())));
+    }
+    CodeLabel {
+        code: String::new(),
+        spans,
+        filter_range: (0..label.len()).into(),
+    }
+}
+
+fn highlight_for(kind: Option<CompletionKind>) -> Option<String> {
+    let name = match kind? {
+        CompletionKind::Class
+        | CompletionKind::Interface
+        | CompletionKind::Enum
+        | CompletionKind::Struct
+        | CompletionKind::TypeParameter => "type",
+        CompletionKind::Method | CompletionKind::Function | CompletionKind::Constructor => {
+            "function"
+        }
+        CompletionKind::Field | CompletionKind::Property => "property",
+        CompletionKind::Variable => "variable",
+        CompletionKind::Constant | CompletionKind::EnumMember => "constant",
+        CompletionKind::Keyword => "keyword",
+        _ => return None,
+    };
+    Some(name.to_string())
 }
 
 /// `accept_eula` is a plain boolean: only `true` accepts.
@@ -352,6 +412,43 @@ mod tests {
 
     fn env_of(configuration: Value) -> Vec<(String, String)> {
         launch_env(&Some(configuration), None, None).unwrap()
+    }
+
+    fn label_text(label: &CodeLabel) -> String {
+        label
+            .spans
+            .iter()
+            .map(|span| match span {
+                CodeLabelSpan::Literal(literal) => literal.text.clone(),
+                CodeLabelSpan::CodeRange(_) => String::new(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn completion_labels_show_package_and_type() {
+        let class = completion_label(
+            "List",
+            Some(" (java.util)"),
+            None,
+            Some(CompletionKind::Interface),
+        );
+        assert_eq!(label_text(&class), "List (java.util)");
+        assert_eq!((class.filter_range.start, class.filter_range.end), (0, 4));
+
+        let method = completion_label(
+            "findByEmail",
+            Some("(String email)"),
+            Some("Optional<Customer>"),
+            Some(CompletionKind::Method),
+        );
+        assert_eq!(
+            label_text(&method),
+            "findByEmail(String email) Optional<Customer>"
+        );
+
+        let plain = completion_label("var", Some(""), Some(""), None);
+        assert_eq!(label_text(&plain), "var");
     }
 
     #[test]
