@@ -103,11 +103,14 @@ The extension requires `accept_eula` before downloading or starting the server. 
       "accept_eula": true,
 
       // Optional. Defaults shown in comments.
-      "data_sharing": "none",       // "none" | "anonymous" | "full"
+      "data_sharing": "none",       // "none" | "anonymous" | "test" | "full"
       "region": "europe",           // africa | americas | apac | china | europe | middle_east | oceania
       "jvm_args": ["-Xmx4g"],       // appended to IJ_JAVA_OPTIONS
       "license_file": "/path/to/license.key",        // INTELLIJ_SERVER_LICENSE_FILE
       "license_server": "https://license.example",   // JETBRAINS_LICENSE_SERVER (floating licenses)
+      // Extra CA certificates (PEM or DER) the server trusts, e.g. the
+      // private CA of a company license server or TLS proxy.
+      "ca_certificates": ["/path/to/company-ca.pem"],
       // Absolute parent directory for per-project server system directories
       // (<system_path>/intellij-<worktree-hash>; logs are in its system/log).
       // Indexes are kept separately under ~/Library/Caches/JetBrains/IntelliJServer (macOS).

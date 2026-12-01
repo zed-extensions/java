@@ -35,7 +35,7 @@ To use it, set `lsp.intellij.settings.accept_eula` to `true`. To stop using it, 
 `\"!intellij\"` to `languages.Java.language_servers` (for example \
 `[\"!intellij\", \"...\"]`).";
 
-const DATA_SHARING_VALUES: &[&str] = &["none", "anonymous", "full"];
+const DATA_SHARING_VALUES: &[&str] = &["none", "anonymous", "test", "full"];
 const REGION_VALUES: &[&str] = &[
     "africa",
     "americas",
@@ -82,16 +82,18 @@ impl LanguageServer for IntellijServer {
 
         let os = current_platform().0;
         let shell_env = worktree.shell_env();
+        let expand_path = |path: &str| {
+            expand_home(path.to_owned(), os, || {
+                shell_env_var(&shell_env, "HOME").map(str::to_owned)
+            })
+        };
         let path_setting = |key| {
             setting_str(&configuration, key)?
-                .map(|path| {
-                    expand_home(path.to_owned(), os, || {
-                        shell_env_var(&shell_env, "HOME").map(str::to_owned)
-                    })
-                })
+                .map(expand_path)
                 .transpose()
         };
-        let privacy = privacy_args(&configuration)?;
+        let mut server_args = privacy_args(&configuration)?;
+        server_args.extend(ca_certificate_args(&configuration, expand_path)?);
         let inherited = shell_env_var(&shell_env, "IJ_JAVA_OPTIONS").map(str::to_owned);
         let env = launch_env(&configuration, inherited, path_setting("license_file")?)?;
 
@@ -132,7 +134,7 @@ impl LanguageServer for IntellijServer {
             "--system-path".to_string(),
             system_path,
         ];
-        args.extend(privacy);
+        args.extend(server_args);
         Ok(zed::Command {
             command: proxy_path,
             args,
@@ -334,6 +336,28 @@ fn privacy_args(configuration: &Option<Value>) -> zed::Result<Vec<String>> {
     let mut args = vec!["--data-sharing".to_string(), data_sharing.to_string()];
     if let Some(region) = validated(configuration, "region", REGION_VALUES)? {
         args.extend(["--region".to_string(), region.to_string()]);
+    }
+    Ok(args)
+}
+
+/// `ca_certificates`: CA files the server trusts in addition to the system's,
+/// e.g. the private CA of a company license server.
+fn ca_certificate_args(
+    configuration: &Option<Value>,
+    expand_path: impl Fn(&str) -> zed::Result<String>,
+) -> zed::Result<Vec<String>> {
+    let Some(value) = configuration
+        .as_ref()
+        .and_then(|configuration| configuration.get("ca_certificates"))
+    else {
+        return Ok(Vec::new());
+    };
+    let paths: Vec<String> = serde_json::from_value(value.clone()).map_err(|err| {
+        format!("`lsp.intellij.settings.ca_certificates` must be a list of file paths: {err}")
+    })?;
+    let mut args = Vec::new();
+    for path in paths {
+        args.extend(["--ca-certificate".to_string(), expand_path(&path)?]);
     }
     Ok(args)
 }
@@ -557,6 +581,10 @@ mod tests {
         assert!(privacy_args(&Some(json!({ "region": "mars" }))).is_err());
         assert!(privacy_args(&Some(json!({ "data_sharing": "some" }))).is_err());
         assert!(privacy_args(&Some(json!({ "region": 42 }))).is_err());
+        assert_eq!(
+            privacy_args(&Some(json!({ "data_sharing": "test" }))).unwrap(),
+            ["--data-sharing", "test"]
+        );
     }
 
     #[test]
@@ -570,6 +598,28 @@ mod tests {
                     .contains(key)
             );
         }
+    }
+
+    #[test]
+    fn ca_certificates_are_passed_as_separate_path_arguments() {
+        let expand = |path: &str| expand_home(path.to_owned(), Os::Mac, || Some("/home/me".into()));
+        assert!(ca_certificate_args(&None, expand).unwrap().is_empty());
+        assert_eq!(
+            ca_certificate_args(
+                &Some(json!({ "ca_certificates": ["/ca/a.pem", "~/My CA/b.der"] })),
+                expand,
+            )
+            .unwrap(),
+            [
+                "--ca-certificate",
+                "/ca/a.pem",
+                "--ca-certificate",
+                "/home/me/My CA/b.der"
+            ]
+        );
+        assert!(
+            ca_certificate_args(&Some(json!({ "ca_certificates": "/ca/a.pem" })), expand).is_err()
+        );
     }
 
     #[test]
