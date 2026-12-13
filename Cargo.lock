@@ -509,6 +509,8 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -642,6 +644,7 @@ name = "proxy-common"
 version = "6.8.30"
 dependencies = [
  "libc",
+ "memchr",
  "percent-encoding",
  "serde",
  "serde_json",

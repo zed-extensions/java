@@ -2,7 +2,7 @@ use serde::Serialize;
 use std::io::{self, Read, Write};
 
 #[cfg(feature = "tokio")]
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 
 pub const CONTENT_LENGTH: &str = "Content-Length";
 pub const HEADER_SEP: &[u8] = b"\r\n\r\n";
@@ -42,23 +42,22 @@ impl<R: Read> LspReader<R> {
 
 #[cfg(feature = "tokio")]
 pub struct AsyncLspReader<R> {
-    reader: R,
+    reader: BufReader<R>,
 }
 
 #[cfg(feature = "tokio")]
 impl<R: AsyncRead + Unpin> AsyncLspReader<R> {
     pub fn new(reader: R) -> Self {
-        Self { reader }
+        Self {
+            reader: BufReader::new(reader),
+        }
     }
 
     pub async fn read_message(&mut self) -> io::Result<Option<Vec<u8>>> {
         let mut header_buf = Vec::new();
         loop {
-            let mut byte = [0u8; 1];
-            match self.reader.read(&mut byte).await {
-                Ok(0) => return Ok(None),
-                Ok(_) => header_buf.push(byte[0]),
-                Err(e) => return Err(e),
+            if self.reader.read_until(b'\n', &mut header_buf).await? == 0 {
+                return Ok(None);
             }
             if header_buf.ends_with(HEADER_SEP) {
                 break;
@@ -66,12 +65,16 @@ impl<R: AsyncRead + Unpin> AsyncLspReader<R> {
         }
 
         let content_length = parse_content_length(&header_buf);
-        let mut content = vec![0u8; content_length];
-        self.reader.read_exact(&mut content).await?;
-
-        let mut message = header_buf;
-        message.extend_from_slice(&content);
-        Ok(Some(message))
+        let start = header_buf.len();
+        let end = start.checked_add(content_length).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Content-Length overflows frame size",
+            )
+        })?;
+        header_buf.resize(end, 0);
+        self.reader.read_exact(&mut header_buf[start..]).await?;
+        Ok(Some(header_buf))
     }
 }
 
@@ -97,16 +100,13 @@ pub fn parse_content_length(header: &[u8]) -> usize {
 /// The JSON body of a raw LSP message — everything after the `\r\n\r\n` header
 /// separator — or `None` if the framing is absent.
 pub fn lsp_body(raw: &[u8]) -> Option<&[u8]> {
-    let sep_pos = raw.windows(4).position(|w| w == HEADER_SEP)?;
+    let sep_pos = memchr::memmem::find(raw, HEADER_SEP)?;
     Some(&raw[sep_pos + 4..])
 }
 
 /// Whether `needle` occurs anywhere in `haystack`.
 pub fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return false;
-    }
-    haystack.windows(needle.len()).any(|w| w == needle)
+    !needle.is_empty() && memchr::memmem::find(haystack, needle).is_some()
 }
 
 pub fn parse_lsp_content(raw: &[u8]) -> Option<serde_json::Value> {
@@ -117,7 +117,9 @@ pub fn parse_lsp_content(raw: &[u8]) -> Option<serde_json::Value> {
 /// message. Used to skip full JSON parsing for notifications, which carry no
 /// `id` and therefore cannot be responses or completion results.
 pub fn raw_has_id(raw: &[u8]) -> bool {
-    lsp_body(raw).is_some_and(|body| contains_subslice(body, b"\"id\":"))
+    // JSON keys may contain Unicode escapes, including the ASCII letters in "id".
+    lsp_body(raw)
+        .is_some_and(|body| contains_subslice(body, b"\"id\"") || contains_subslice(body, br"\u00"))
 }
 
 pub fn encode_lsp(value: &impl Serialize) -> String {
@@ -156,6 +158,31 @@ mod tests {
         assert!(reader.read_message().unwrap().is_none()); // EOF
     }
 
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn preserves_fragmented_headers_and_back_to_back_frames() {
+        use tokio::io::AsyncWriteExt;
+        let first = b"Content-Type: application/json\r\ncontent-length: 2\r\n\r\n{}";
+        let second = frame(r#"{"id" : 17}"#);
+        let (mut writer, stream) = tokio::io::duplex(32);
+        let mut reader = AsyncLspReader::new(stream);
+        let expected = second.clone();
+        let sender = tokio::spawn(async move {
+            for chunk in first[..30].chunks(3) {
+                writer.write_all(chunk).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+            writer
+                .write_all(&[&first[30..], &second].concat())
+                .await
+                .unwrap();
+        });
+        assert_eq!(reader.read_message().await.unwrap().unwrap(), first);
+        assert_eq!(reader.read_message().await.unwrap().unwrap(), expected);
+        assert!(reader.read_message().await.unwrap().is_none());
+        sender.await.unwrap();
+    }
+
     #[test]
     fn parses_content_length_case_insensitively() {
         assert_eq!(parse_content_length(b"Content-Length: 42\r\n\r\n"), 42);
@@ -180,6 +207,8 @@ mod tests {
     #[test]
     fn raw_has_id_detects_id_field() {
         assert!(raw_has_id(&frame(r#"{"id":1}"#)));
+        assert!(raw_has_id(&frame(r#"{"id" : 1}"#)));
+        assert!(raw_has_id(&frame(r#"{"\u0069d":1}"#)));
         assert!(!raw_has_id(&frame(r#"{"method":"x"}"#)));
     }
 }

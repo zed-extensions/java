@@ -1,19 +1,25 @@
-use crate::{lsp_error, pending::PendingResponses};
-use proxy_common::{encode_lsp, path_to_file_uri};
+use crate::lsp_error;
+use proxy_common::{path_to_file_uri, FrameWriter, PendingResponses};
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     env,
     fs::{self, OpenOptions},
+    future::Future,
     io::Write,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Condvar, Mutex,
+        Arc, Mutex,
     },
-    thread::{self, JoinHandle},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    sync::Notify,
+    task::{spawn_blocking, JoinHandle},
+    time::Instant,
 };
 
 const DECOMPILED_DIR: &str = "jdtls_decompiled";
@@ -23,7 +29,7 @@ const MAX_QUEUED_JOBS: usize = 64;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(2);
 
-pub type SharedWriter = Arc<Mutex<Box<dyn Write + Send>>>;
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RewriteMode {
@@ -43,7 +49,7 @@ pub struct RewriteJob {
     pub mode: RewriteMode,
     pub priority: Priority,
     pub deadline: Instant,
-    pub complete: Box<dyn FnOnce(Value) + Send>,
+    pub complete: Box<dyn FnOnce(Value) -> BoxFuture<'static, ()> + Send>,
 }
 
 #[derive(Clone)]
@@ -58,8 +64,8 @@ struct Inner {
     request_counter: AtomicU64,
     max_bulk_jobs: usize,
     state: Mutex<State>,
-    work_available: Condvar,
-    state_changed: Condvar,
+    work_available: Notify,
+    state_changed: Notify,
     workers: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -95,63 +101,46 @@ enum UriStatus {
 }
 
 trait ClassContentFetcher: Send + Sync {
-    fn fetch(&self, uri: &str, request_id: Value) -> Option<String>;
+    fn fetch<'a>(&'a self, uri: &'a str, request_id: Value) -> BoxFuture<'a, Option<String>>;
     fn cancel(&self, request_id: &Value);
 }
 
 struct JdtlsFetcher {
-    writer: SharedWriter,
+    writer: FrameWriter,
     pending: Arc<PendingResponses>,
 }
 
 impl ClassContentFetcher for JdtlsFetcher {
-    fn fetch(&self, uri: &str, request_id: Value) -> Option<String> {
-        let receiver = self.pending.register(request_id.clone());
-        let request = encode_lsp(&json!({
-            "jsonrpc": "2.0",
-            "id": request_id,
-            "method": "java/classFileContents",
-            "params": { "uri": uri }
-        }));
-
-        let write_succeeded = {
-            let mut writer = self.writer.lock().unwrap();
-            writer.write_all(request.as_bytes()).is_ok() && writer.flush().is_ok()
-        };
-        if !write_succeeded {
-            self.pending.remove(&request_id);
-            return None;
-        }
-
-        match receiver.recv_timeout(FETCH_TIMEOUT) {
-            Ok(response) => response
+    fn fetch<'a>(&'a self, uri: &'a str, request_id: Value) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let response = self
+                .pending
+                .request(
+                    &self.writer,
+                    request_id,
+                    "java/classFileContents",
+                    json!({ "uri": uri }),
+                    FETCH_TIMEOUT,
+                )
+                .await
+                .ok()?;
+            response
                 .get("result")
                 .and_then(Value::as_str)
                 .filter(|content| !content.is_empty())
-                .map(str::to_string),
-            Err(_) => {
-                self.pending.remove(&request_id);
-                None
-            }
-        }
+                .map(str::to_owned)
+        })
     }
 
     fn cancel(&self, request_id: &Value) {
         self.pending.remove(request_id);
-        let cancel = encode_lsp(&json!({
-            "jsonrpc": "2.0",
-            "method": "$/cancelRequest",
-            "params": { "id": request_id }
-        }));
-        let mut writer = self.writer.lock().unwrap();
-        let _ = writer.write_all(cancel.as_bytes());
-        let _ = writer.flush();
+        self.writer.cancel(request_id);
     }
 }
 
 impl DecompileCoordinator {
     pub fn new(
-        writer: SharedWriter,
+        writer: FrameWriter,
         pending: Arc<PendingResponses>,
         owned_id_prefix: String,
     ) -> Self {
@@ -178,8 +167,8 @@ impl DecompileCoordinator {
                 request_counter: AtomicU64::new(1),
                 max_bulk_jobs: job_workers.saturating_sub(1).max(1),
                 state: Mutex::new(State::default()),
-                work_available: Condvar::new(),
-                state_changed: Condvar::new(),
+                work_available: Notify::new(),
+                state_changed: Notify::new(),
                 workers: Mutex::new(Vec::new()),
             }),
         };
@@ -187,14 +176,14 @@ impl DecompileCoordinator {
         let mut workers = Vec::with_capacity(fetch_workers + job_workers + 1);
         for _ in 0..fetch_workers {
             let inner = Arc::clone(&coordinator.inner);
-            workers.push(thread::spawn(move || fetch_worker(inner)));
+            workers.push(tokio::spawn(fetch_worker(inner)));
         }
         for _ in 0..job_workers {
             let inner = Arc::clone(&coordinator.inner);
-            workers.push(thread::spawn(move || job_worker(inner)));
+            workers.push(tokio::spawn(job_worker(inner)));
         }
         let inner = Arc::clone(&coordinator.inner);
-        workers.push(thread::spawn(move || deadline_worker(inner)));
+        workers.push(tokio::spawn(deadline_worker(inner)));
         *coordinator.inner.workers.lock().unwrap() = workers;
 
         coordinator
@@ -214,7 +203,7 @@ impl DecompileCoordinator {
         } else {
             state.interactive_jobs.push_back(job);
         }
-        self.inner.work_available.notify_all();
+        self.inner.work_available.notify_waiters();
         Ok(())
     }
 
@@ -229,8 +218,8 @@ impl DecompileCoordinator {
         for request_id in request_ids {
             self.inner.fetcher.cancel(&request_id);
         }
-        self.inner.state_changed.notify_all();
-        self.inner.work_available.notify_all();
+        self.inner.state_changed.notify_waiters();
+        self.inner.work_available.notify_waiters();
     }
 
     pub fn consume_cancellation(&self, token: u64) -> bool {
@@ -251,7 +240,7 @@ impl DecompileCoordinator {
             .contains(&token)
     }
 
-    pub fn shutdown(&self) {
+    pub async fn shutdown(&self) {
         let queued = {
             let mut state = self.inner.state.lock().unwrap();
             if state.shutdown {
@@ -263,18 +252,18 @@ impl DecompileCoordinator {
                 queued
             }
         };
-        self.inner.work_available.notify_all();
-        self.inner.state_changed.notify_all();
+        self.inner.work_available.notify_waiters();
+        self.inner.state_changed.notify_waiters();
 
         for job in queued {
             if !self.consume_cancellation(job.token) {
-                (job.complete)(job.message);
+                (job.complete)(job.message).await;
             }
         }
 
         let workers = std::mem::take(&mut *self.inner.workers.lock().unwrap());
         for worker in workers {
-            let _ = worker.join();
+            let _ = worker.await;
         }
     }
 
@@ -320,25 +309,29 @@ fn detach_orphaned_fetches(state: &mut State) -> Vec<Value> {
     request_ids
 }
 
-fn job_worker(inner: Arc<Inner>) {
+async fn job_worker(inner: Arc<Inner>) {
     loop {
+        let changed = inner.work_available.notified();
         let job = {
             let mut state = inner.state.lock().unwrap();
-            loop {
-                if state.shutdown {
-                    return;
-                }
-                if let Some(job) = state.interactive_jobs.pop_front() {
-                    break job;
-                }
-                if state.bulk_jobs_active < inner.max_bulk_jobs {
-                    if let Some(job) = state.bulk_jobs.pop_front() {
-                        state.bulk_jobs_active += 1;
-                        break job;
-                    }
-                }
-                state = inner.work_available.wait(state).unwrap();
+            if state.shutdown {
+                return;
             }
+            if let Some(job) = state.interactive_jobs.pop_front() {
+                Some(job)
+            } else if state.bulk_jobs_active < inner.max_bulk_jobs {
+                let job = state.bulk_jobs.pop_front();
+                if job.is_some() {
+                    state.bulk_jobs_active += 1;
+                }
+                job
+            } else {
+                None
+            }
+        };
+        let Some(job) = job else {
+            changed.await;
+            continue;
         };
 
         if is_canceled(&inner, job.token) {
@@ -355,49 +348,43 @@ fn job_worker(inner: Arc<Inner>) {
                 job.mode,
                 job.priority,
                 job.deadline,
-            );
+            )
+            .await;
         }
         let canceled = is_canceled(&inner, job.token);
         finish_job(&inner, job.token, job.priority);
         if !canceled {
-            (job.complete)(message);
+            (job.complete)(message).await;
         }
     }
 }
 
-fn deadline_worker(inner: Arc<Inner>) {
+async fn deadline_worker(inner: Arc<Inner>) {
     loop {
-        let expired = {
+        let changed = inner.work_available.notified();
+        let (expired, next_deadline) = {
             let mut state = inner.state.lock().unwrap();
-            loop {
-                if state.shutdown {
-                    return;
-                }
-
-                let now = Instant::now();
-                let mut expired = take_expired_jobs(&mut state.interactive_jobs, now);
-                expired.extend(take_expired_jobs(&mut state.bulk_jobs, now));
-                if !expired.is_empty() {
-                    break expired;
-                }
-
-                let next_deadline = state
-                    .interactive_jobs
-                    .iter()
-                    .chain(state.bulk_jobs.iter())
-                    .map(|job| job.deadline)
-                    .min();
-                state = if let Some(deadline) = next_deadline {
-                    let timeout = deadline.saturating_duration_since(Instant::now());
-                    inner.work_available.wait_timeout(state, timeout).unwrap().0
-                } else {
-                    inner.work_available.wait(state).unwrap()
-                };
+            if state.shutdown {
+                return;
             }
+            let now = Instant::now();
+            let mut expired = take_expired_jobs(&mut state.interactive_jobs, now);
+            expired.extend(take_expired_jobs(&mut state.bulk_jobs, now));
+            let next = state
+                .interactive_jobs
+                .iter()
+                .chain(&state.bulk_jobs)
+                .map(|job| job.deadline)
+                .min();
+            (expired, next)
         };
-
         for job in expired {
-            (job.complete)(job.message);
+            (job.complete)(job.message).await;
+        }
+        if let Some(deadline) = next_deadline {
+            let _ = tokio::time::timeout_at(deadline, changed).await;
+        } else {
+            changed.await;
         }
     }
 }
@@ -435,10 +422,10 @@ fn finish_job(inner: &Inner, token: u64, priority: Priority) {
             || matches!(entry.status, UriStatus::InFlight { .. })
             || matches!(entry.status, UriStatus::Failed(retry_after) if retry_after > now)
     });
-    inner.work_available.notify_all();
+    inner.work_available.notify_waiters();
 }
 
-fn rewrite_message(
+async fn rewrite_message(
     inner: &Inner,
     token: u64,
     message: &mut Value,
@@ -459,7 +446,7 @@ fn rewrite_message(
         return;
     }
 
-    let replacements = resolve_uris(inner, token, &uris, priority, deadline);
+    let replacements = resolve_uris(inner, token, uris, priority, deadline).await;
     match mode {
         RewriteMode::Locations => {
             replace_jdt_location_uris(result, &replacements);
@@ -468,108 +455,113 @@ fn rewrite_message(
     }
 }
 
-fn resolve_uris(
+async fn resolve_uris(
     inner: &Inner,
     token: u64,
-    uris: &[String],
+    uris: Vec<String>,
     priority: Priority,
     deadline: Instant,
 ) -> HashMap<String, String> {
-    let mut replacements = HashMap::new();
-    let mut unresolved = Vec::new();
-
-    for uri in uris {
-        let path = cache_path_in(&inner.cache_dir, uri);
-        if path.is_file() {
-            replacements.insert(uri.clone(), path_to_file_uri(&path));
-        } else {
-            unresolved.push(uri.clone());
+    let directory = inner.cache_dir.clone();
+    let (mut replacements, unresolved) = spawn_blocking(move || {
+        let mut replacements = HashMap::new();
+        let mut unresolved = Vec::new();
+        for uri in uris {
+            let path = cache_path_in(&directory, &uri);
+            if path.is_file() {
+                replacements.insert(uri, path_to_file_uri(&path));
+            } else {
+                unresolved.push(uri);
+            }
         }
-    }
+        (replacements, unresolved)
+    })
+    .await
+    .expect("cache lookup panicked");
     if unresolved.is_empty() {
         return replacements;
     }
 
-    let mut state = inner.state.lock().unwrap();
-    let now = Instant::now();
-    state.uris.retain(|_, entry| {
-        !entry.waiters.is_empty()
-            || matches!(entry.status, UriStatus::InFlight { .. })
-            || matches!(entry.status, UriStatus::Failed(retry_after) if retry_after > now)
-    });
-    if state.canceled_jobs.contains(&token) {
-        return replacements;
-    }
+    {
+        let mut state = inner.state.lock().unwrap();
+        let now = Instant::now();
+        state.uris.retain(|_, entry| {
+            !entry.waiters.is_empty()
+                || matches!(entry.status, UriStatus::InFlight { .. })
+                || matches!(entry.status, UriStatus::Failed(retry_after) if retry_after > now)
+        });
+        if state.shutdown || state.canceled_jobs.contains(&token) || now >= deadline {
+            return replacements;
+        }
 
-    for uri in &unresolved {
-        let mut enqueue = None;
-        match state.uris.get_mut(uri) {
-            Some(entry) => {
-                entry.waiters.insert(token);
-                match entry.status {
-                    UriStatus::Ready(ref file_uri) => {
+        for uri in &unresolved {
+            let mut enqueue = None;
+            match state.uris.get_mut(uri) {
+                Some(entry) => {
+                    entry.waiters.insert(token);
+                    match entry.status {
+                        UriStatus::Ready(ref file_uri) => {
+                            replacements.insert(uri.clone(), file_uri.clone());
+                        }
+                        UriStatus::Failed(retry_after) if retry_after <= Instant::now() => {
+                            entry.status = UriStatus::Queued(priority);
+                            enqueue = Some(priority);
+                        }
+                        UriStatus::Queued(Priority::Bulk) if priority == Priority::Interactive => {
+                            entry.status = UriStatus::Queued(Priority::Interactive);
+                            enqueue = Some(Priority::Interactive);
+                        }
+                        _ => {}
+                    }
+                }
+                None => {
+                    state.uris.insert(
+                        uri.clone(),
+                        UriEntry {
+                            status: UriStatus::Queued(priority),
+                            waiters: HashSet::from([token]),
+                        },
+                    );
+                    enqueue = Some(priority);
+                }
+            }
+            if let Some(priority) = enqueue {
+                queue_uri(&mut state, uri.clone(), priority);
+            }
+        }
+    }
+    inner.work_available.notify_waiters();
+
+    let orphaned = loop {
+        let changed = inner.state_changed.notified();
+        {
+            let mut state = inner.state.lock().unwrap();
+            let mut waiting = false;
+            for uri in &unresolved {
+                match state.uris.get(uri).map(|entry| &entry.status) {
+                    Some(UriStatus::Ready(file_uri)) => {
                         replacements.insert(uri.clone(), file_uri.clone());
                     }
-                    UriStatus::Failed(retry_after) if retry_after <= Instant::now() => {
-                        entry.status = UriStatus::Queued(priority);
-                        enqueue = Some(priority);
-                    }
-                    UriStatus::Queued(Priority::Bulk) if priority == Priority::Interactive => {
-                        entry.status = UriStatus::Queued(Priority::Interactive);
-                        enqueue = Some(Priority::Interactive);
-                    }
-                    _ => {}
+                    Some(UriStatus::Queued(_) | UriStatus::InFlight { .. }) => waiting = true,
+                    Some(UriStatus::Failed(_)) | None => {}
                 }
             }
-            None => {
-                state.uris.insert(
-                    uri.clone(),
-                    UriEntry {
-                        status: UriStatus::Queued(priority),
-                        waiters: HashSet::from([token]),
-                    },
-                );
-                enqueue = Some(priority);
-            }
-        }
-        if let Some(priority) = enqueue {
-            queue_uri(&mut state, uri.clone(), priority);
-        }
-    }
-    inner.work_available.notify_all();
 
-    loop {
-        let mut waiting = false;
-        for uri in &unresolved {
-            match state.uris.get(uri).map(|entry| &entry.status) {
-                Some(UriStatus::Ready(file_uri)) => {
-                    replacements.insert(uri.clone(), file_uri.clone());
+            if !waiting
+                || state.shutdown
+                || state.canceled_jobs.contains(&token)
+                || Instant::now() >= deadline
+            {
+                for uri in &unresolved {
+                    if let Some(entry) = state.uris.get_mut(uri) {
+                        entry.waiters.remove(&token);
+                    }
                 }
-                Some(UriStatus::Queued(_) | UriStatus::InFlight { .. }) => waiting = true,
-                Some(UriStatus::Failed(_)) | None => {}
+                break detach_orphaned_fetches(&mut state);
             }
         }
-
-        if !waiting
-            || state.shutdown
-            || state.canceled_jobs.contains(&token)
-            || Instant::now() >= deadline
-        {
-            break;
-        }
-
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let (next_state, _) = inner.state_changed.wait_timeout(state, remaining).unwrap();
-        state = next_state;
-    }
-
-    for uri in &unresolved {
-        if let Some(entry) = state.uris.get_mut(uri) {
-            entry.waiters.remove(&token);
-        }
-    }
-    let orphaned = detach_orphaned_fetches(&mut state);
-    drop(state);
+        let _ = tokio::time::timeout_at(deadline, changed).await;
+    };
     for request_id in orphaned {
         inner.fetcher.cancel(&request_id);
     }
@@ -584,15 +576,22 @@ fn queue_uri(state: &mut State, uri: String, priority: Priority) {
     }
 }
 
-fn fetch_worker(inner: Arc<Inner>) {
+async fn fetch_worker(inner: Arc<Inner>) {
     loop {
-        let Some((uri, priority, request_id)) = take_uri_work(&inner) else {
+        let Some((uri, priority, request_id)) = take_uri_work(&inner).await else {
             return;
         };
 
-        let content = inner.fetcher.fetch(&uri, request_id.clone());
-        let resolved = content
-            .and_then(|content| write_cached_source(&inner.cache_dir, &uri, content.as_bytes()));
+        let resolved = match inner.fetcher.fetch(&uri, request_id.clone()).await {
+            Some(content) => {
+                let directory = inner.cache_dir.clone();
+                let uri = uri.clone();
+                spawn_blocking(move || write_cached_source(&directory, &uri, content.as_bytes()))
+                    .await
+                    .expect("cache write panicked")
+            }
+            None => None,
+        };
 
         let mut state = inner.state.lock().unwrap();
         if priority == Priority::Bulk {
@@ -619,42 +618,44 @@ fn fetch_worker(inner: Arc<Inner>) {
         if remove_ready {
             state.uris.remove(&uri);
         }
-        inner.state_changed.notify_all();
-        inner.work_available.notify_all();
+        inner.state_changed.notify_waiters();
+        inner.work_available.notify_waiters();
     }
 }
 
-fn take_uri_work(inner: &Inner) -> Option<(String, Priority, Value)> {
-    let mut state = inner.state.lock().unwrap();
+async fn take_uri_work(inner: &Inner) -> Option<(String, Priority, Value)> {
     loop {
-        if state.shutdown {
-            return None;
+        let changed = inner.work_available.notified();
+        {
+            let mut state = inner.state.lock().unwrap();
+            if state.shutdown {
+                return None;
+            }
+
+            let candidate = pop_valid_uri(&mut state, Priority::Interactive).or_else(|| {
+                if state.bulk_fetches == 0 {
+                    pop_valid_uri(&mut state, Priority::Bulk)
+                } else {
+                    None
+                }
+            });
+
+            if let Some((uri, priority)) = candidate {
+                let sequence = inner.request_counter.fetch_add(1, Ordering::Relaxed);
+                let request_id =
+                    Value::String(format!("{}decompile-{sequence}", inner.owned_id_prefix));
+                if priority == Priority::Bulk {
+                    state.bulk_fetches += 1;
+                }
+                if let Some(entry) = state.uris.get_mut(&uri) {
+                    entry.status = UriStatus::InFlight {
+                        request_id: request_id.clone(),
+                    };
+                }
+                return Some((uri, priority, request_id));
+            }
         }
-
-        let candidate = pop_valid_uri(&mut state, Priority::Interactive).or_else(|| {
-            if state.bulk_fetches == 0 {
-                pop_valid_uri(&mut state, Priority::Bulk)
-            } else {
-                None
-            }
-        });
-
-        if let Some((uri, priority)) = candidate {
-            let sequence = inner.request_counter.fetch_add(1, Ordering::Relaxed);
-            let request_id =
-                Value::String(format!("{}decompile-{sequence}", inner.owned_id_prefix));
-            if priority == Priority::Bulk {
-                state.bulk_fetches += 1;
-            }
-            if let Some(entry) = state.uris.get_mut(&uri) {
-                entry.status = UriStatus::InFlight {
-                    request_id: request_id.clone(),
-                };
-            }
-            return Some((uri, priority, request_id));
-        }
-
-        state = inner.work_available.wait(state).unwrap();
+        changed.await;
     }
 }
 
@@ -952,10 +953,10 @@ fn replace_in_strings(value: &mut Value, replacements: &HashMap<String, String>)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{
-        atomic::{AtomicUsize, Ordering},
-        mpsc,
-    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use std::thread;
+    use tokio::sync::oneshot;
 
     struct FakeFetcher {
         calls: AtomicUsize,
@@ -987,13 +988,15 @@ mod tests {
     }
 
     impl ClassContentFetcher for FakeFetcher {
-        fn fetch(&self, uri: &str, _request_id: Value) -> Option<String> {
-            self.calls.fetch_add(1, Ordering::Relaxed);
-            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
-            self.max_active.fetch_max(active, Ordering::SeqCst);
-            thread::sleep(self.delay);
-            self.active.fetch_sub(1, Ordering::SeqCst);
-            self.succeeds.then(|| format!("class {} {{}}", uri.len()))
+        fn fetch<'a>(&'a self, uri: &'a str, _request_id: Value) -> BoxFuture<'a, Option<String>> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_active.fetch_max(active, Ordering::SeqCst);
+                tokio::time::sleep(self.delay).await;
+                self.active.fetch_sub(1, Ordering::SeqCst);
+                self.succeeds.then(|| format!("class {} {{}}", uri.len()))
+            })
         }
 
         fn cancel(&self, _request_id: &Value) {
@@ -1008,7 +1011,7 @@ mod tests {
         )
     }
 
-    fn rewrite_for_test(
+    async fn rewrite_for_test(
         coordinator: &DecompileCoordinator,
         token: u64,
         uris: &[String],
@@ -1017,10 +1020,11 @@ mod tests {
         resolve_uris(
             &coordinator.inner,
             token,
-            uris,
+            uris.to_vec(),
             priority,
             Instant::now() + Duration::from_secs(2),
         )
+        .await
     }
 
     fn cached_path(coordinator: &DecompileCoordinator, uri: &str) -> PathBuf {
@@ -1105,8 +1109,8 @@ mod tests {
         assert_eq!(uris, vec![uri]);
     }
 
-    #[test]
-    fn concurrent_waiters_share_one_fetch() {
+    #[tokio::test]
+    async fn concurrent_waiters_share_one_fetch() {
         let fetcher = Arc::new(FakeFetcher::new(Duration::from_millis(20)));
         let coordinator =
             DecompileCoordinator::with_fetcher(fetcher.clone(), "test-".to_string(), 2, 0);
@@ -1116,23 +1120,27 @@ mod tests {
         let first = {
             let coordinator = coordinator.clone();
             let uri = uri.clone();
-            thread::spawn(move || rewrite_for_test(&coordinator, 1, &[uri], Priority::Interactive))
+            tokio::spawn(async move {
+                rewrite_for_test(&coordinator, 1, &[uri], Priority::Interactive).await
+            })
         };
         let second = {
             let coordinator = coordinator.clone();
             let uri = uri.clone();
-            thread::spawn(move || rewrite_for_test(&coordinator, 2, &[uri], Priority::Interactive))
+            tokio::spawn(async move {
+                rewrite_for_test(&coordinator, 2, &[uri], Priority::Interactive).await
+            })
         };
 
-        assert_eq!(first.join().unwrap().len(), 1);
-        assert_eq!(second.join().unwrap().len(), 1);
+        assert_eq!(first.await.unwrap().len(), 1);
+        assert_eq!(second.await.unwrap().len(), 1);
         assert_eq!(fetcher.calls.load(Ordering::Relaxed), 1);
         let _ = fs::remove_file(cached_path(&coordinator, &uri));
-        coordinator.shutdown();
+        coordinator.shutdown().await;
     }
 
-    #[test]
-    fn interactive_fetches_use_bounded_parallelism() {
+    #[tokio::test]
+    async fn interactive_fetches_use_bounded_parallelism() {
         let fetcher = Arc::new(FakeFetcher::new(Duration::from_millis(30)));
         let coordinator =
             DecompileCoordinator::with_fetcher(fetcher.clone(), "test-".to_string(), 2, 0);
@@ -1144,18 +1152,20 @@ mod tests {
         }
 
         assert_eq!(
-            rewrite_for_test(&coordinator, 1, &uris, Priority::Interactive).len(),
+            rewrite_for_test(&coordinator, 1, &uris, Priority::Interactive)
+                .await
+                .len(),
             uris.len()
         );
         assert_eq!(fetcher.max_active.load(Ordering::SeqCst), 2);
         for uri in &uris {
             let _ = fs::remove_file(cached_path(&coordinator, uri));
         }
-        coordinator.shutdown();
+        coordinator.shutdown().await;
     }
 
-    #[test]
-    fn deadline_returns_completed_replacements_only() {
+    #[tokio::test(start_paused = true)]
+    async fn deadline_returns_completed_replacements_only() {
         let fetcher = Arc::new(FakeFetcher::new(Duration::from_millis(50)));
         let coordinator = DecompileCoordinator::with_fetcher(fetcher, "test-".to_string(), 1, 0);
         let uris = vec![unique_uri("deadline-a"), unique_uri("deadline-b")];
@@ -1166,26 +1176,27 @@ mod tests {
         let replacements = resolve_uris(
             &coordinator.inner,
             1,
-            &uris,
+            uris.clone(),
             Priority::Interactive,
             Instant::now() + Duration::from_millis(70),
-        );
+        )
+        .await;
 
         assert_eq!(replacements.len(), 1);
         for uri in &uris {
             let _ = fs::remove_file(cached_path(&coordinator, uri));
         }
-        coordinator.shutdown();
+        coordinator.shutdown().await;
     }
 
-    #[test]
-    fn queued_jobs_complete_when_their_deadline_expires() {
+    #[tokio::test(start_paused = true)]
+    async fn queued_jobs_complete_when_their_deadline_expires() {
         let fetcher = Arc::new(FakeFetcher::new(Duration::from_millis(150)));
         let coordinator =
             DecompileCoordinator::with_fetcher(fetcher.clone(), "deadline-".to_string(), 1, 1);
         let first_uri = unique_uri("blocking-job");
         let second_uri = unique_uri("queued-deadline");
-        let (first_tx, _first_rx) = mpsc::channel();
+        let (first_tx, _first_rx) = oneshot::channel();
         assert!(coordinator
             .submit(RewriteJob {
                 token: 1,
@@ -1193,19 +1204,19 @@ mod tests {
                 mode: RewriteMode::Locations,
                 priority: Priority::Interactive,
                 deadline: Instant::now() + Duration::from_secs(1),
-                complete: Box::new(move |message| {
+                complete: Box::new(move |message| Box::pin(async move {
                     let _ = first_tx.send(message);
-                }),
+                })),
             })
             .is_ok());
         let worker_start_deadline = Instant::now() + Duration::from_secs(1);
         while fetcher.active.load(Ordering::SeqCst) == 0 && Instant::now() < worker_start_deadline {
-            thread::sleep(Duration::from_millis(1));
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
         assert_eq!(fetcher.active.load(Ordering::SeqCst), 1);
 
         let original = json!({ "result": [{ "uri": second_uri }] });
-        let (second_tx, second_rx) = mpsc::channel();
+        let (second_tx, second_rx) = oneshot::channel();
         assert!(coordinator
             .submit(RewriteJob {
                 token: 2,
@@ -1213,21 +1224,24 @@ mod tests {
                 mode: RewriteMode::Locations,
                 priority: Priority::Interactive,
                 deadline: Instant::now() + Duration::from_millis(20),
-                complete: Box::new(move |message| {
+                complete: Box::new(move |message| Box::pin(async move {
                     let _ = second_tx.send(message);
-                }),
+                })),
             })
             .is_ok());
 
         assert_eq!(
-            second_rx.recv_timeout(Duration::from_millis(500)).unwrap(),
+            tokio::time::timeout(Duration::from_millis(500), second_rx)
+                .await
+                .unwrap()
+                .unwrap(),
             original
         );
-        coordinator.shutdown();
+        coordinator.shutdown().await;
     }
 
-    #[test]
-    fn canceling_one_waiter_keeps_shared_fetch_alive() {
+    #[tokio::test]
+    async fn canceling_one_waiter_keeps_shared_fetch_alive() {
         let fetcher = Arc::new(FakeFetcher::new(Duration::from_millis(50)));
         let coordinator =
             DecompileCoordinator::with_fetcher(fetcher.clone(), "test-".to_string(), 1, 0);
@@ -1237,12 +1251,16 @@ mod tests {
         let first = {
             let coordinator = coordinator.clone();
             let uri = uri.clone();
-            thread::spawn(move || rewrite_for_test(&coordinator, 1, &[uri], Priority::Interactive))
+            tokio::spawn(async move {
+                rewrite_for_test(&coordinator, 1, &[uri], Priority::Interactive).await
+            })
         };
         let second = {
             let coordinator = coordinator.clone();
             let uri = uri.clone();
-            thread::spawn(move || rewrite_for_test(&coordinator, 2, &[uri], Priority::Interactive))
+            tokio::spawn(async move {
+                rewrite_for_test(&coordinator, 2, &[uri], Priority::Interactive).await
+            })
         };
         while {
             let state = coordinator.inner.state.lock().unwrap();
@@ -1251,19 +1269,19 @@ mod tests {
                 .get(&uri)
                 .is_none_or(|entry| entry.waiters.len() < 2)
         } {
-            thread::yield_now();
+            tokio::task::yield_now().await;
         }
         coordinator.cancel(1);
 
-        assert!(first.join().unwrap().is_empty());
-        assert_eq!(second.join().unwrap().len(), 1);
+        assert!(first.await.unwrap().is_empty());
+        assert_eq!(second.await.unwrap().len(), 1);
         assert_eq!(fetcher.cancellations.load(Ordering::Relaxed), 0);
         let _ = fs::remove_file(cached_path(&coordinator, &uri));
-        coordinator.shutdown();
+        coordinator.shutdown().await;
     }
 
-    #[test]
-    fn timed_out_fetch_does_not_poison_immediate_retry() {
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_fetch_does_not_poison_immediate_retry() {
         let fetcher = Arc::new(FakeFetcher::new(Duration::from_millis(60)));
         let coordinator =
             DecompileCoordinator::with_fetcher(fetcher.clone(), "retry-".to_string(), 2, 0);
@@ -1272,27 +1290,29 @@ mod tests {
         let first = resolve_uris(
             &coordinator.inner,
             1,
-            std::slice::from_ref(&uri),
+            vec![uri.clone()],
             Priority::Interactive,
             Instant::now() + Duration::from_millis(10),
-        );
+        )
+        .await;
         let second = resolve_uris(
             &coordinator.inner,
             2,
-            std::slice::from_ref(&uri),
+            vec![uri.clone()],
             Priority::Interactive,
             Instant::now() + Duration::from_millis(250),
-        );
+        )
+        .await;
 
         assert!(first.is_empty());
         assert_eq!(second.len(), 1);
         assert_eq!(fetcher.calls.load(Ordering::Relaxed), 2);
         assert_eq!(fetcher.cancellations.load(Ordering::Relaxed), 1);
-        coordinator.shutdown();
+        coordinator.shutdown().await;
     }
 
-    #[test]
-    fn negative_cache_prevents_immediate_retry_storms() {
+    #[tokio::test]
+    async fn negative_cache_prevents_immediate_retry_storms() {
         let fetcher = Arc::new(FakeFetcher::failing(Duration::ZERO));
         let coordinator =
             DecompileCoordinator::with_fetcher(fetcher.clone(), "test-".to_string(), 1, 0);
@@ -1305,6 +1325,7 @@ mod tests {
             std::slice::from_ref(&uri),
             Priority::Interactive
         )
+        .await
         .is_empty());
         assert!(rewrite_for_test(
             &coordinator,
@@ -1312,13 +1333,14 @@ mod tests {
             std::slice::from_ref(&uri),
             Priority::Interactive
         )
+        .await
         .is_empty());
         assert_eq!(fetcher.calls.load(Ordering::Relaxed), 1);
-        coordinator.shutdown();
+        coordinator.shutdown().await;
     }
 
-    #[test]
-    fn coordinators_do_not_share_cache_across_server_sessions() {
+    #[tokio::test]
+    async fn coordinators_do_not_share_cache_across_server_sessions() {
         let uri = unique_uri("session-cache");
         let first_fetcher = Arc::new(FakeFetcher::new(Duration::ZERO));
         let first = DecompileCoordinator::with_fetcher(
@@ -1328,11 +1350,13 @@ mod tests {
             0,
         );
         assert_eq!(
-            rewrite_for_test(&first, 1, std::slice::from_ref(&uri), Priority::Interactive).len(),
+            rewrite_for_test(&first, 1, std::slice::from_ref(&uri), Priority::Interactive)
+                .await
+                .len(),
             1
         );
         let first_cache = first.inner.cache_dir.clone();
-        first.shutdown();
+        first.shutdown().await;
         first.cleanup_cache();
         assert!(!first_cache.exists());
 
@@ -1351,16 +1375,17 @@ mod tests {
                 std::slice::from_ref(&uri),
                 Priority::Interactive
             )
+            .await
             .len(),
             1
         );
         assert_eq!(second_fetcher.calls.load(Ordering::Relaxed), 1);
-        second.shutdown();
+        second.shutdown().await;
         second.cleanup_cache();
     }
 
-    #[test]
-    fn canceling_a_queued_bulk_job_retires_all_state() {
+    #[tokio::test]
+    async fn canceling_a_queued_bulk_job_retires_all_state() {
         let fetcher = Arc::new(FakeFetcher::new(Duration::ZERO));
         let coordinator =
             DecompileCoordinator::with_fetcher(fetcher, "queued-cancel-".to_string(), 0, 0);
@@ -1371,26 +1396,27 @@ mod tests {
                 mode: RewriteMode::Locations,
                 priority: Priority::Bulk,
                 deadline: Instant::now() + Duration::from_secs(1),
-                complete: Box::new(|_| {}),
+                complete: Box::new(|_| Box::pin(async {})),
             })
             .is_ok());
 
         coordinator.cancel(7);
 
-        let state = coordinator.inner.state.lock().unwrap();
-        assert!(!state.canceled_jobs.contains(&7));
-        assert!(state.bulk_jobs.is_empty());
-        drop(state);
-        coordinator.shutdown();
+        {
+            let state = coordinator.inner.state.lock().unwrap();
+            assert!(!state.canceled_jobs.contains(&7));
+            assert!(state.bulk_jobs.is_empty());
+        }
+        coordinator.shutdown().await;
     }
 
-    #[test]
-    fn shutdown_completes_queued_jobs_unchanged() {
+    #[tokio::test]
+    async fn shutdown_completes_queued_jobs_unchanged() {
         let fetcher = Arc::new(FakeFetcher::new(Duration::ZERO));
         let coordinator =
             DecompileCoordinator::with_fetcher(fetcher, "shutdown-".to_string(), 0, 0);
         let original = json!({ "result": [{ "uri": "jdt://contents/test/A.class" }] });
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = oneshot::channel();
         assert!(coordinator
             .submit(RewriteJob {
                 token: 8,
@@ -1398,15 +1424,15 @@ mod tests {
                 mode: RewriteMode::Locations,
                 priority: Priority::Interactive,
                 deadline: Instant::now() + Duration::from_secs(1),
-                complete: Box::new(move |message| {
+                complete: Box::new(move |message| Box::pin(async move {
                     let _ = sender.send(message);
-                }),
+                })),
             })
             .is_ok());
 
-        coordinator.shutdown();
+        coordinator.shutdown().await;
 
-        assert_eq!(receiver.recv().unwrap(), original);
+        assert_eq!(receiver.await.unwrap(), original);
     }
 
     #[test]

@@ -1,17 +1,11 @@
-use serde::{Deserialize, Serialize};
+use proxy_common::{FrameWriter, PendingResponses};
+use serde::Deserialize;
 use serde_json::Value;
-use std::{
-    io::{BufRead, BufReader, Read, Write},
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
-    },
-    time::Duration,
-};
+use std::{io, sync::Arc, time::Duration};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::{net::TcpListener, task::JoinSet};
 
-use crate::pending::PendingResponses;
-use proxy_common::encode_lsp;
-
+const MAX_HTTP_HANDLERS: usize = 64;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const BUILD_TIMEOUT: Duration = Duration::from_secs(300);
@@ -51,38 +45,109 @@ impl HttpBody {
     }
 }
 
-#[derive(Serialize)]
-struct LspRequest {
-    jsonrpc: &'static str,
-    id: Value,
-    method: String,
-    params: Value,
+pub async fn serve(
+    listener: TcpListener,
+    writer: FrameWriter,
+    pending: Arc<PendingResponses>,
+    prefix: String,
+) {
+    let mut next_id = 1u64;
+    let mut handlers = JoinSet::new();
+    loop {
+        tokio::select! {
+            connection = listener.accept(), if handlers.len() < MAX_HTTP_HANDLERS => {
+                let (stream, _) = match connection {
+                    Ok(connection) => connection,
+                    Err(error) => {
+                        crate::lsp_warn!("HTTP accept failed: {error}");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                };
+                let writer = writer.clone();
+                let pending = pending.clone();
+                let id = format!("{prefix}http-{next_id}");
+                next_id += 1;
+                handlers.spawn(handle_http(stream, writer, pending, id));
+            }
+            _ = handlers.join_next(), if !handlers.is_empty() => {}
+        }
+    }
 }
 
-pub fn handle_http(
-    mut stream: std::net::TcpStream,
-    writer: Arc<Mutex<impl Write>>,
+async fn handle_http(
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    writer: FrameWriter,
     pending: Arc<PendingResponses>,
-    counter: Arc<AtomicU64>,
-    owned_id_prefix: &str,
+    id: String,
 ) {
-    let mut reader = BufReader::new(&stream);
-
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line).is_err() {
+    // A partial loopback request should eventually release its handler slot.
+    let Ok(Some(req)) = tokio::time::timeout(STARTUP_TIMEOUT, read_request(&mut stream)).await
+    else {
+        return;
+    };
+    if req.method == "zed/javaTestRunner/start" {
+        let adapter_port = req.params["adapterPort"]
+            .as_u64()
+            .and_then(|port| u16::try_from(port).ok())
+            .filter(|port| *port > 0);
+        let result = match adapter_port {
+            Some(port) => crate::test_runner::start(port).await,
+            None => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid DAP port",
+            )),
+        };
+        let response = match result {
+            Ok((dap_port, result_port)) => serde_json::json!({
+                "result": { "dapPort": dap_port, "resultPort": result_port }
+            }),
+            Err(error) => serde_json::json!({
+                "error": { "code": -32603, "message": error.to_string() }
+            }),
+        };
+        write_response(&mut stream, &response).await;
         return;
     }
 
+    let timeout = req.timeout();
+    let id = Value::String(id);
+    let response = match pending
+        .request(&writer, id.clone(), &req.method, req.params, timeout)
+        .await
+    {
+        Ok(response) => response,
+        Err(error) if error.kind() == io::ErrorKind::TimedOut => serde_json::json!({
+            "jsonrpc": "2.0", "id": id, "error": { "code": -32803,
+            "message": format!("Request to language server timed out after {}ms.", timeout.as_millis()) }
+        }),
+        Err(_) => serde_json::json!({
+            "jsonrpc": "2.0", "id": id, "error": { "code": -32603,
+            "message": "Failed to write request to language server." }
+        }),
+    };
+    write_response(&mut stream, &response).await;
+}
+
+async fn read_request(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> Option<HttpBody> {
+    let mut reader = BufReader::new(&mut *stream);
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).await.is_err() {
+        return None;
+    }
+
     if !request_line.starts_with("POST") {
-        let _ = stream.write_all(b"HTTP/1.1 405 Method Not Allowed\r\n\r\n");
-        return;
+        let _ = stream
+            .write_all(b"HTTP/1.1 405 Method Not Allowed\r\n\r\n")
+            .await;
+        return None;
     }
 
     let mut content_length = 0usize;
     loop {
         let mut line = String::new();
-        if reader.read_line(&mut line).is_err() {
-            return;
+        if reader.read_line(&mut line).await.is_err() {
+            return None;
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -96,211 +161,117 @@ pub fn handle_http(
     }
 
     let mut body = vec![0u8; content_length];
-    if reader.read_exact(&mut body).is_err() {
-        return;
+    if reader.read_exact(&mut body).await.is_err() {
+        return None;
     }
 
-    let req: HttpBody = match serde_json::from_slice(&body) {
-        Ok(r) => r,
+    match serde_json::from_slice(&body) {
+        Ok(req) => Some(req),
         Err(_) => {
-            let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
-            return;
+            let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+            None
         }
-    };
-
-    if req.method == "zed/javaTestRunner/start" {
-        let result = req.params["adapterPort"]
-            .as_u64()
-            .and_then(|port| u16::try_from(port).ok())
-            .filter(|port| *port > 0)
-            .ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid DAP port")
-            })
-            .and_then(crate::test_runner::start);
-        let response = match result {
-            Ok((dap_port, result_port)) => serde_json::json!({
-                "result": { "dapPort": dap_port, "resultPort": result_port }
-            }),
-            Err(error) => serde_json::json!({
-                "error": { "code": -32603, "message": error.to_string() }
-            }),
-        };
-        write_response(&mut stream, &response);
-        return;
     }
-
-    let seq = counter.fetch_add(1, Ordering::Relaxed);
-    let id = Value::String(format!("{owned_id_prefix}http-{seq}"));
-    let rx = pending.register(id.clone());
-    let timeout = req.timeout();
-
-    let lsp_req = LspRequest {
-        jsonrpc: "2.0",
-        id: id.clone(),
-        method: req.method,
-        params: req.params,
-    };
-    let encoded = encode_lsp(&lsp_req);
-    let request_sent = {
-        let mut w = writer.lock().unwrap();
-        w.write_all(encoded.as_bytes()).is_ok() && w.flush().is_ok()
-    };
-
-    let response = if request_sent {
-        match rx.recv_timeout(timeout) {
-            Ok(resp) => resp,
-            Err(_) => {
-                pending.remove(&id);
-                let cancel = encode_lsp(&serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "method": "$/cancelRequest",
-                    "params": { "id": id }
-                }));
-                let mut w = writer.lock().unwrap();
-                let _ = w.write_all(cancel.as_bytes());
-                let _ = w.flush();
-
-                serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": {
-                        "code": -32803,
-                        "message": format!(
-                            "Request to language server timed out after {}ms.",
-                            timeout.as_millis()
-                        )
-                    }
-                })
-            }
-        }
-    } else {
-        pending.remove(&id);
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": {
-                "code": -32603,
-                "message": "Failed to write request to language server."
-            }
-        })
-    };
-
-    write_response(&mut stream, &response);
 }
 
-fn write_response(stream: &mut std::net::TcpStream, response: &Value) {
+async fn write_response(stream: &mut (impl AsyncWrite + Unpin), response: &Value) {
     let resp_body = serde_json::to_vec(response).unwrap();
     let http_resp = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
         resp_body.len()
     );
-    let _ = stream.write_all(http_resp.as_bytes());
-    let _ = stream.write_all(&resp_body);
+    let _ = stream.write_all(http_resp.as_bytes()).await;
+    let _ = stream.write_all(&resp_body).await;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proxy_common::{parse_lsp_content, LspReader};
+    use proxy_common::{parse_lsp_content, AsyncLspReader};
     use serde_json::json;
-    use std::{
-        net::{TcpListener, TcpStream},
-        thread::{self, JoinHandle},
+    use tokio::{
+        io::{duplex, DuplexStream},
+        task::JoinHandle,
     };
 
     struct HttpExchange {
-        client: TcpStream,
-        lsp: LspReader<TcpStream>,
+        client: DuplexStream,
+        lsp: AsyncLspReader<DuplexStream>,
         pending: Arc<PendingResponses>,
         handler: JoinHandle<()>,
     }
 
     impl HttpExchange {
-        fn start(method: &str, params: Value) -> Self {
-            let (mut client, server) = connected_streams();
-            let (writer, lsp) = connected_streams();
+        async fn start(method: &str, params: Value) -> Self {
+            let (mut client, server) = duplex(4096);
+            let (writer, lsp) = duplex(4096);
             let pending = Arc::new(PendingResponses::new());
-            let handler_pending = pending.clone();
-            let handler = thread::spawn(move || {
-                handle_http(
-                    server,
-                    Arc::new(Mutex::new(writer)),
-                    handler_pending,
-                    Arc::new(AtomicU64::new(1)),
-                    "test-",
-                );
-            });
+            let (writer, _) = FrameWriter::start(writer);
+            let handler = tokio::spawn(handle_http(
+                server,
+                writer,
+                pending.clone(),
+                "test-http-1".into(),
+            ));
             let body = json!({ "method": method, "params": params }).to_string();
-            write!(
-                client,
+            let request = format!(
                 "POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
-            )
-            .unwrap();
-
+            );
+            client.write_all(request.as_bytes()).await.unwrap();
             Self {
                 client,
-                lsp: LspReader::new(lsp),
+                lsp: AsyncLspReader::new(lsp),
                 pending,
                 handler,
             }
         }
 
-        fn next_lsp_message(&mut self) -> Value {
-            let message = self.lsp.read_message().unwrap().unwrap();
+        async fn next_lsp_message(&mut self) -> Value {
+            let message = self.lsp.read_message().await.unwrap().unwrap();
             parse_lsp_content(&message).unwrap()
         }
 
-        fn finish(mut self) -> Value {
+        async fn finish(mut self) -> Value {
             let mut response = String::new();
-            self.client.read_to_string(&mut response).unwrap();
-            self.handler.join().unwrap();
+            self.client.read_to_string(&mut response).await.unwrap();
+            self.handler.await.unwrap();
             let (headers, body) = response.split_once("\r\n\r\n").unwrap();
             assert!(headers.starts_with("HTTP/1.1 200 OK"));
             serde_json::from_str(body).unwrap()
         }
     }
 
-    fn connected_streams() -> (TcpStream, TcpStream) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (server, _) = listener.accept().unwrap();
-        for stream in [&client, &server] {
-            stream
-                .set_read_timeout(Some(Duration::from_secs(15)))
-                .unwrap();
-        }
-        (client, server)
-    }
-
-    #[test]
-    fn build_succeeding_after_the_default_timeout_returns_success() {
+    #[tokio::test(start_paused = true)]
+    async fn build_succeeding_after_the_default_timeout_returns_success() {
         let mut exchange = HttpExchange::start(
             "workspace/executeCommand",
             json!({
                 "command": "vscode.java.buildWorkspace",
                 "arguments": ["{\"mainClass\":\"example.Main\",\"isFullBuild\":false}"],
             }),
-        );
-        let request = exchange.next_lsp_message();
+        )
+        .await;
+        let request = exchange.next_lsp_message().await;
 
-        thread::sleep(DEFAULT_TIMEOUT + Duration::from_secs(1));
+        tokio::time::sleep(DEFAULT_TIMEOUT + Duration::from_secs(1)).await;
         let response = json!({ "jsonrpc": "2.0", "id": request["id"], "result": 1 });
         assert!(exchange.pending.route(&response));
 
-        assert_eq!(exchange.finish(), response);
+        assert_eq!(exchange.finish().await, response);
     }
 
-    #[test]
-    fn ordinary_request_timeout_cancels_the_request_and_reports_its_duration() {
+    #[tokio::test(start_paused = true)]
+    async fn ordinary_request_timeout_cancels_the_request_and_reports_its_duration() {
         let mut exchange = HttpExchange::start(
             "workspace/executeCommand",
             json!({ "command": "vscode.java.resolveMainMethod" }),
-        );
-        let request = exchange.next_lsp_message();
+        )
+        .await;
+        let request = exchange.next_lsp_message().await;
 
-        let cancellation = exchange.next_lsp_message();
-        let response = exchange.finish();
+        let cancellation = exchange.next_lsp_message().await;
+        let response = exchange.finish().await;
 
         assert_eq!(cancellation["method"], "$/cancelRequest");
         assert_eq!(cancellation["params"]["id"], request["id"]);

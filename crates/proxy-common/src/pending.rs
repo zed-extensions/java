@@ -1,28 +1,66 @@
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
-    sync::{mpsc, Mutex},
+    sync::Mutex,
 };
 
+use tokio::sync::oneshot;
+
+#[derive(Default)]
 pub struct PendingResponses {
     state: Mutex<State>,
 }
 
 #[derive(Default)]
 struct State {
-    pending: HashMap<Value, mpsc::Sender<Value>>,
+    pending: HashMap<Value, oneshot::Sender<Value>>,
     owned: HashSet<Value>,
 }
 
 impl PendingResponses {
     pub fn new() -> Self {
-        Self {
-            state: Mutex::new(State::default()),
+        Self::default()
+    }
+
+    pub async fn request(
+        &self,
+        writer: &crate::FrameWriter,
+        id: Value,
+        method: &str,
+        params: Value,
+        timeout: std::time::Duration,
+    ) -> std::io::Result<Value> {
+        use std::io::{Error, ErrorKind};
+        let mut response = self.register(id.clone());
+        let frame = crate::encode_lsp(&serde_json::json!({
+            "jsonrpc": "2.0", "id": id, "method": method, "params": params
+        }));
+        let exchange = async {
+            let reply = tokio::select! {
+                result = writer.write(frame.into_bytes()) => {
+                    result?;
+                    response.await
+                }
+                result = &mut response => result,
+            };
+            reply.map_err(|_| Error::new(ErrorKind::BrokenPipe, "request closed"))
+        };
+        match tokio::time::timeout(timeout, exchange).await {
+            Ok(Ok(response)) => Ok(response),
+            Ok(Err(error)) => {
+                self.remove(&id);
+                Err(error)
+            }
+            Err(_) => {
+                self.remove(&id);
+                writer.cancel(&id);
+                Err(ErrorKind::TimedOut.into())
+            }
         }
     }
 
-    pub fn register(&self, id: Value) -> mpsc::Receiver<Value> {
-        let (sender, receiver) = mpsc::channel();
+    pub fn register(&self, id: Value) -> oneshot::Receiver<Value> {
+        let (sender, receiver) = oneshot::channel();
         let mut state = self.state.lock().unwrap();
         state.owned.insert(id.clone());
         state.pending.insert(id, sender);
@@ -78,7 +116,7 @@ mod tests {
         let response = json!({ "jsonrpc": "2.0", "id": id, "result": "ok" });
 
         assert!(pending.route(&response));
-        assert_eq!(receiver.recv().unwrap(), response);
+        assert_eq!(receiver.blocking_recv().unwrap(), response);
         assert!(!pending.route(&response));
     }
 

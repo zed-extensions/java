@@ -1,9 +1,9 @@
 use serde::Serialize;
 use std::sync::OnceLock;
 
-use crate::output::Output;
+use proxy_common::FrameWriter;
 
-static OUTPUT: OnceLock<Output> = OnceLock::new();
+static OUTPUT: OnceLock<FrameWriter> = OnceLock::new();
 
 /// LSP `MessageType` constants as defined in the specification.
 /// https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#messageType
@@ -33,7 +33,7 @@ struct LogMessageParams<'a> {
 /// displays the message in its Server Logs panel.
 ///
 /// The shared output broker serializes this with every other LSP frame.
-pub fn init(output: Output) {
+pub fn init(output: FrameWriter) {
     let _ = OUTPUT.set(output);
 }
 
@@ -48,7 +48,9 @@ fn send_log_message(level: u8, message: &str) {
     };
 
     if let Some(output) = OUTPUT.get() {
-        output.send_value(&notification);
+        if !output.try_notify(&notification) {
+            eprintln!("{message}");
+        }
     }
 }
 

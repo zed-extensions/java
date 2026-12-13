@@ -9,39 +9,16 @@
 
 use std::sync::Arc;
 
-use proxy_common::AsyncLspReader;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::sync::Mutex;
+use proxy_common::{AsyncLspReader, FrameWriter};
+use tokio::io::AsyncRead;
+#[cfg(windows)]
+use tokio::io::AsyncWrite;
 
 use crate::channel::{
     is_gradle_build_file_save, is_initialized_notification, is_injected_response,
     parse_publish_diagnostics, EditorChannel,
 };
 use crate::sync::SyncScheduler;
-
-/// A cloneable handle for writing framed LSP messages to the language server.
-/// Wraps the LS-side writer behind a mutex so both the editor→LS pump and the
-/// sync worker's injected commands can share it.
-#[derive(Clone)]
-pub struct LsWriter {
-    inner: Arc<Mutex<Box<dyn AsyncWrite + Send + Unpin>>>,
-}
-
-impl LsWriter {
-    pub fn new<W: AsyncWrite + Send + Unpin + 'static>(writer: W) -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(Box::new(writer))),
-        }
-    }
-
-    /// Write raw bytes to the LS, flushing afterward. Errors are swallowed; a
-    /// dead LS surfaces via the pumps' read loops ending.
-    pub async fn send(&self, bytes: Vec<u8>) {
-        let mut w = self.inner.lock().await;
-        let _ = w.write_all(&bytes).await;
-        let _ = w.flush().await;
-    }
-}
 
 /// Pump messages from the language server to the editor via `channel`, parsing
 /// LSP framing so that:
@@ -87,15 +64,13 @@ pub async fn pump_ls_to_editor<R: AsyncRead + Unpin>(ls_reader: R, channel: Arc<
 /// Runs until stdin closes.
 pub async fn pump_editor_to_ls<R: AsyncRead + Unpin>(
     editor_reader: R,
-    ls_writer: LsWriter,
+    ls_writer: FrameWriter,
     scheduler: SyncScheduler,
 ) {
     let mut reader = AsyncLspReader::new(editor_reader);
     let mut initialized_sent = false;
 
     while let Ok(Some(raw)) = reader.read_message().await {
-        ls_writer.send(raw.clone()).await;
-
         // Initial sync once the server is ready, then re-sync on every save of a
         // Gradle build file — the build model (plugins, closures, classpaths)
         // can change and the language server otherwise keeps stale completions.
@@ -108,6 +83,9 @@ pub async fn pump_editor_to_ls<R: AsyncRead + Unpin>(
             initialized_sent && is_gradle_build_file_save(&raw)
         };
 
+        if ls_writer.write(raw).await.is_err() {
+            break;
+        }
         if should_sync {
             scheduler.request().await;
         }

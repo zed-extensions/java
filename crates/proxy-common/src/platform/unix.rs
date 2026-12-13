@@ -1,23 +1,11 @@
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
-use std::thread;
-use std::time::Duration;
+use std::{future::Future, time::Duration};
 
-pub fn spawn_parent_monitor(alive: Arc<AtomicBool>, child_pid: u32) {
-    thread::spawn(move || {
-        let ppid = unsafe { libc::getppid() };
-        loop {
-            thread::sleep(Duration::from_secs(5));
-            if !alive.load(Ordering::Relaxed) {
-                break;
-            }
-            if unsafe { libc::kill(ppid, 0) } != 0 {
-                alive.store(false, Ordering::Relaxed);
-                unsafe { libc::kill(child_pid as i32, libc::SIGTERM) };
-                break;
-            }
+pub fn monitor_parent() -> impl Future<Output = ()> {
+    let parent = unsafe { libc::getppid() };
+    async move {
+        // POSIX reparents the proxy when its original parent terminates.
+        while unsafe { libc::getppid() } == parent {
+            tokio::time::sleep(Duration::from_secs(5)).await;
         }
-    });
+    }
 }

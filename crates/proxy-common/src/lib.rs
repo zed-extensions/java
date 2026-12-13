@@ -1,14 +1,20 @@
 //! Primitives shared by the Zed Java extension's native binaries
 //! (`java-lsp-proxy` and `gradle-lsp-bridge`):
 //!
-//! - [`lsp`]: LSP message framing — a streaming reader, content parsing, and
-//!   encoding helpers.
-//! - [`platform`]: a parent-process monitor that terminates the spawned child
-//!   when the editor that launched us goes away.
-//! - [`uri`]: filesystem-path-to-`file://`-URI conversion.
+//! With the Tokio feature enabled, both binaries can use the buffered frame reader,
+//! ordered writer, request/reply routing, and platform process supervision.
 
+#[cfg(feature = "tokio")]
+mod frame_writer;
 pub mod lsp;
+#[cfg(feature = "tokio")]
 pub mod platform;
+#[cfg(feature = "tokio")]
+pub use frame_writer::FrameWriter;
+#[cfg(feature = "tokio")]
+mod pending;
+#[cfg(feature = "tokio")]
+pub use pending::PendingResponses;
 pub mod uri;
 
 #[cfg(feature = "tokio")]
@@ -17,5 +23,5 @@ pub use lsp::{
     contains_subslice, encode_lsp, lsp_body, parse_content_length, parse_lsp_content, raw_has_id,
     write_raw, write_to_stdout, LspReader, CONTENT_LENGTH, HEADER_SEP,
 };
-pub use platform::spawn_parent_monitor;
+
 pub use uri::{file_uri_to_path, path_to_file_uri};
