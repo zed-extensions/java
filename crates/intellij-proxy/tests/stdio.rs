@@ -61,7 +61,7 @@ async fn library_navigation_round_trips_through_the_intellij_executable() {
     );
 
     let inside_library = json!({"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":uri}}});
-    let foreign = json!({"jsonrpc":"2.0","id":3,"method":"textDocument/diagnostic","params":{"textDocument":{"uri":"file:///tmp/jdtls_decompiled/session/A.java"}}});
+    let foreign = json!({"jsonrpc":"2.0","id":3,"method":"textDocument/diagnostic","params":{"textDocument":{"uri":proxy_common::test_util::cached_document_uri(proxy_common::contract::DECOMPILED_DIR)}}});
     editor
         .write_all(encode_lsp(&inside_library).as_bytes())
         .await

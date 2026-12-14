@@ -25,7 +25,7 @@
 
 use percent_encoding::percent_decode_str;
 use proxy_common::{
-    contract::{sha1_hex, LIBRARY_SOURCES_DIR},
+    contract::{sha1_hex, ENTRY_CACHE, LIBRARY_SOURCES_DIR},
     file_uri_to_path,
     fs::{write_atomically, WriteOptions},
     path_to_file_uri, ZED_PATH_ENCODE_SET,
@@ -274,8 +274,9 @@ fn extract(
     root: &Path,
     record_prefix: bool,
 ) -> Result<Extracted, Miss> {
-    let archive_dir = root.join(archive_key(&jar.archive));
-    let target = archive_dir.join(relative);
+    let archive_dir = root.join(ENTRY_CACHE).join(archive_key(&jar.archive));
+    // ZIP entry names stay distinct on case-insensitive filesystems.
+    let target = archive_dir.join(sha1_hex(&jar.entry)).join(relative);
 
     // Inflate under the archive's lock; write the copy after releasing it.
     let (size, crc, content) = with_archive(&jar.archive, archive, |zip| {
@@ -328,14 +329,22 @@ fn record_jar_prefix(archive_dir: &Path, prefix: &str) -> Option<()> {
 pub fn jar_uri_for_cached(path: &Path, root: &Path) -> Option<String> {
     let relative = path.strip_prefix(root).ok()?;
     let mut components = relative.components();
-    let key = components.next()?;
+    let first = components.next()?;
+    let archive_dir = if first.as_os_str() == ENTRY_CACHE {
+        let key = components.next()?;
+        components.next()?;
+        root.join(ENTRY_CACHE).join(key)
+    } else {
+        // Files opened by an earlier proxy use the archive hash directly under the root.
+        root.join(first)
+    };
     let entry: Vec<_> = components
         .map(|component| component.as_os_str().to_string_lossy().into_owned())
         .collect();
     if entry.is_empty() {
         return None;
     }
-    let prefix = read_jar_prefix(&root.join(key).join(PREFIX_FILE))?;
+    let prefix = read_jar_prefix(&archive_dir.join(PREFIX_FILE))?;
     let entry = entry
         .iter()
         .map(|segment| percent_encoding::utf8_percent_encode(segment, ENTRY_ENCODE_SET).to_string())
@@ -520,10 +529,7 @@ fn insert_bounded<K: Eq + std::hash::Hash, V>(
     map.insert(key, value);
 }
 
-/// Whether `target` is an intact copy of the archive entry. The file is read
-/// only when it, or the archive, changed since it was last verified — e.g.
-/// edited, or overwritten by an entry whose name differs only in case on a
-/// case-insensitive file system.
+/// Check the cached copy's contents when its file stamp or archive identity changes.
 fn is_verified_copy(target: &Path, archive: ArchiveIdentity, size: u64, crc: u32) -> bool {
     let Some(stamp) = FileStamp::of(target) else {
         return false;
@@ -824,18 +830,30 @@ mod tests {
         );
         let foo = jar_uri(&archive, "a/Foo.java");
         let upper = jar_uri(&archive, "a/FOO.java");
-        // On case-insensitive file systems both entries share one file.
+        let lower_path = file_uri_to_path(&materialize_uri(&foo, &root).unwrap()).unwrap();
+        let upper_path = file_uri_to_path(&materialize_uri(&upper, &root).unwrap()).unwrap();
+        assert!(!lower_path
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&upper_path.to_string_lossy()));
+        assert_eq!(fs::read_to_string(&lower_path).unwrap(), "class Foo {}");
         assert_eq!(
-            materialized_content(&foo, &root).as_deref(),
-            Some("class Foo {}")
+            fs::read_to_string(&upper_path).unwrap(),
+            "class FOO { int x; }"
         );
+        assert_eq!(jar_uri_for_cached(&lower_path, &root), Some(foo));
+        assert_eq!(jar_uri_for_cached(&upper_path, &root), Some(upper));
+        remove_dir(&dir);
+    }
+
+    #[test]
+    fn restores_uris_for_files_opened_from_the_original_cache_layout() {
+        let dir = temp_dir("old-layout");
+        let legacy = dir.join(archive_key(Path::new("src.zip")));
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join(PREFIX_FILE), "jar:///jdk/src.zip!/").unwrap();
         assert_eq!(
-            materialized_content(&upper, &root).as_deref(),
-            Some("class FOO { int x; }")
-        );
-        assert_eq!(
-            materialized_content(&foo, &root).as_deref(),
-            Some("class Foo {}")
+            jar_uri_for_cached(&legacy.join("java/lang/String.java"), &dir).as_deref(),
+            Some("jar:///jdk/src.zip!/java/lang/String.java")
         );
         remove_dir(&dir);
     }

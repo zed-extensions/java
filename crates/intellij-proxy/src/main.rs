@@ -219,7 +219,8 @@ mod tests {
     }
     #[test]
     fn intellij_server_never_sees_jdtls_decompiled_sources() {
-        let uri = "file:///tmp/jdtls_decompiled/session_x/uri_y/String.java";
+        let uri =
+            proxy_common::test_util::cached_document_uri(proxy_common::contract::DECOMPILED_DIR);
         let did_open = json!({
             "jsonrpc": "2.0",
             "method": "textDocument/didOpen",

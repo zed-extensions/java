@@ -84,7 +84,9 @@ As an alternative to JDTLS, the extension can run JetBrains' [IntelliJ language 
 > [!IMPORTANT]
 > `intellij-server` is **proprietary** software governed by the JetBrains User Agreement, and requires an **IntelliJ IDEA Ultimate or All Products Pack subscription** (a 30-day trial is shared with IntelliJ IDEA). The extension downloads it directly from JetBrains (about 390 MB, about 1.6 GB unpacked); it is not redistributed. Zed is not an officially supported client.
 
-The server is opt-in: it only starts when you list it in `language_servers`, and only after you accept the agreement. Read the agreement (`EULA.txt` in the server directory, or the bundled `LICENSE.txt` on [Open VSX](https://open-vsx.org/extension/JetBrains/intellij-server)), then accept it and switch Java to IntelliJ:
+On Zed versions that support `opt_in_languages`, list `intellij` under Java’s `language_servers` to enable it. Older versions may request startup by default. If you see an unexpected acceptance prompt, add `"!intellij"` to Java’s `language_servers` to disable it.
+
+The extension requires `accept_eula` before downloading or starting the server. Read the agreement in the server’s `EULA.txt` or the bundled `LICENSE.txt` on [Open VSX](https://open-vsx.org/extension/JetBrains/intellij-server). To accept it and switch Java to IntelliJ, use these settings.
 
 ```jsonc
 "languages": {

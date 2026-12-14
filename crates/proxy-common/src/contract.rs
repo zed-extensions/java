@@ -48,23 +48,54 @@ pub const LIBRARY_SOURCES_DIR: &str = "intellij_library_sources";
 /// Folder the JDTLS proxy writes decompiled classes into.
 pub const DECOMPILED_DIR: &str = "jdtls_decompiled";
 
-/// Cache paths come from the host even when the caller runs in WASI.
+pub const ENTRY_CACHE: &str = "entries-v2";
+
+/// Recognize layouts written by either proxy, including earlier archive caches.
 pub fn in_navigation_cache(path: &str, cache: &str) -> bool {
-    path.split(['/', '\\']).any(|part| {
-        let Some(suffix) = part.strip_prefix(cache) else {
-            return false;
+    let mut parts = path.split(['/', '\\']);
+    while let Some(part) = parts.next() {
+        if !is_cache_root_name(part, cache) {
+            continue;
+        }
+        let mut tail = parts.clone();
+        let Some(first) = tail.next() else { continue };
+        let generated = match cache {
+            LIBRARY_SOURCES_DIR if first == ENTRY_CACHE => {
+                tail.next().is_some_and(is_digest) && tail.next().is_some_and(is_digest)
+            }
+            LIBRARY_SOURCES_DIR => is_digest(first),
+            DECOMPILED_DIR => {
+                let mut session = first.split('_');
+                session.next() == Some("session")
+                    && session.next().is_some_and(is_digest)
+                    && (0..3).all(|_| session.next().is_some_and(is_decimal))
+                    && session.next().is_none()
+            }
+            _ => false,
         };
-        if suffix.is_empty() {
+        if generated {
             return true;
         }
-        fn digits(s: &str) -> bool {
-            !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
-        }
-        match suffix.strip_prefix("-p").and_then(|s| s.split_once('-')) {
-            Some((pid, time)) => digits(pid) && digits(time),
-            None => suffix.strip_prefix('-').is_some_and(digits),
-        }
-    })
+    }
+    false
+}
+
+fn is_digest(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_decimal(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_cache_root_name(part: &str, cache: &str) -> bool {
+    let Some(suffix) = part.strip_prefix(cache) else {
+        return false;
+    };
+    if let Some((pid, stamp)) = suffix.strip_prefix("-p").and_then(|s| s.split_once('-')) {
+        return is_decimal(pid) && is_decimal(stamp);
+    }
+    suffix.is_empty() || suffix.strip_prefix('-').is_some_and(is_decimal)
 }
 
 #[cfg(test)]
@@ -72,23 +103,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn recognizes_host_cache_components() {
+    fn recognizes_generated_layouts_without_reserving_project_names() {
+        let hash = sha1_hex("example");
         assert!(in_navigation_cache(
-            r"C:\Temp\intellij_library_sources-123\A.java",
+            &format!(r"C:\Temp\intellij_library_sources-123\{ENTRY_CACHE}\{hash}\{hash}\A.java"),
             LIBRARY_SOURCES_DIR
         ));
         assert!(in_navigation_cache(
-            "/tmp/jdtls_decompiled-p123-456/file",
-            DECOMPILED_DIR
-        ));
-        assert!(!in_navigation_cache(
-            "/work/my-intellij_library_sources/A.java",
+            &format!("/tmp/intellij_library_sources/{hash}/pkg/A.java"),
             LIBRARY_SOURCES_DIR
         ));
-        assert!(!in_navigation_cache(
-            "/work/jdtls_decompiled-tools/A.java",
+        assert!(in_navigation_cache(
+            &format!("/tmp/jdtls_decompiled-p42-456/session_{hash}_42_456_1/uri_{hash}/A.java"),
             DECOMPILED_DIR
         ));
+        for cache in [LIBRARY_SOURCES_DIR, DECOMPILED_DIR] {
+            for path in [
+                format!("/work/{cache}"),
+                format!("/work/{cache}/src/A.java"),
+                format!(r"C:\work\{cache}-123\src\A.java"),
+            ] {
+                assert!(!in_navigation_cache(&path, cache), "{path}");
+            }
+        }
     }
 
     #[test]

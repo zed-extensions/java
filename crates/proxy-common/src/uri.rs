@@ -1,6 +1,7 @@
 use percent_encoding::{
     percent_decode_str, utf8_percent_encode, AsciiSet, CONTROLS, NON_ALPHANUMERIC,
 };
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 const PATH_ENCODE_SET: AsciiSet = NON_ALPHANUMERIC
@@ -41,7 +42,7 @@ pub fn zed_file_uri(path: &str, windows: bool) -> String {
     if !windows {
         return format!("file://{}", utf8_percent_encode(path, ZED_PATH_ENCODE_SET));
     }
-    let path = path.replace('\\', "/");
+    let path = normalize_windows_path(path);
     match path.strip_prefix("//") {
         Some(unc) => format!("file://{}", utf8_percent_encode(unc, ZED_PATH_ENCODE_SET)),
         None => format!(
@@ -82,17 +83,12 @@ pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
 /// [`path_to_file_uri`] for a path given as a string, with the platform
 /// spelled out (the WASM extension runs on a different OS than its paths).
 pub fn file_uri_from_path_string(path: &str, windows: bool) -> String {
-    let mut normalized = if windows {
-        path.replace('\\', "/")
+    let normalized = if windows {
+        Cow::Owned(normalize_windows_path(path))
     } else {
-        path.to_string()
+        Cow::Borrowed(path)
     };
     if windows {
-        if let Some(unc) = normalized.strip_prefix("//?/UNC/") {
-            normalized = format!("//{unc}");
-        } else if let Some(verbatim) = normalized.strip_prefix("//?/") {
-            normalized = verbatim.to_string();
-        }
         if let Some(unc) = normalized.strip_prefix("//") {
             return format!("file://{}", utf8_percent_encode(unc, &PATH_ENCODE_SET));
         }
@@ -106,6 +102,17 @@ pub fn file_uri_from_path_string(path: &str, windows: bool) -> String {
         "{prefix}{}",
         utf8_percent_encode(&normalized, &PATH_ENCODE_SET)
     )
+}
+
+fn normalize_windows_path(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    if let Some(unc) = normalized.strip_prefix("//?/UNC/") {
+        return format!("//{unc}");
+    }
+    if let Some(verbatim) = normalized.strip_prefix("//?/") {
+        return verbatim.to_owned();
+    }
+    normalized
 }
 
 #[cfg(test)]
@@ -160,6 +167,14 @@ mod tests {
         );
         assert_eq!(
             file_uri_from_path_string(r"\\?\UNC\server\share\A.java", true),
+            "file://server/share/A.java"
+        );
+        assert_eq!(
+            zed_file_uri(r"\\?\C:\work (copy)\A.java", true),
+            "file:///C:/work%20(copy)/A.java"
+        );
+        assert_eq!(
+            zed_file_uri(r"\\?\UNC\server\share\A.java", true),
             "file://server/share/A.java"
         );
     }

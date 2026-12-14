@@ -17,5 +17,6 @@ tokio = { version = "1", features = ["rt", "io-std", "io-util", "macros", "net",
 serde_json = "1.0"
 
 [dev-dependencies]
+proxy-common = { workspace = true, features = ["test-util"] }
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }

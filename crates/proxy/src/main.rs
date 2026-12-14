@@ -707,7 +707,7 @@ mod tests {
     async fn jdtls_never_sees_intellij_library_sources() {
         let fixture = RoutingFixture::new();
         let context = fixture.stdin_context();
-        let uri = "file:///work/intellij_library_sources/k/java.base/java/lang/String.java";
+        let uri = proxy_common::test_util::cached_document_uri(LIBRARY_SOURCES_DIR);
         let did_open = json!({
             "jsonrpc": "2.0",
             "method": "textDocument/didOpen",
@@ -812,7 +812,7 @@ mod tests {
             "method": "textDocument/didOpen",
             "params": {
                 "textDocument": {
-                    "uri": "file:///tmp/jdtls_decompiled/session_x/uri_y/String.java"
+                    "uri": proxy_common::test_util::cached_document_uri(DECOMPILED_DIR)
                 }
             }
         })));
@@ -828,7 +828,7 @@ mod tests {
             "method": "textDocument/publishDiagnostics",
             "params": {
                 "textDocument": {
-                    "uri": "file:///tmp/jdtls_decompiled/session_x/uri_y/String.java"
+                    "uri": proxy_common::test_util::cached_document_uri(DECOMPILED_DIR)
                 }
             }
         })));
@@ -843,7 +843,7 @@ mod tests {
             "method": "textDocument/didOpen",
             "params": {
                 "textDocument": {
-                    "uri": "file:///tmp/jdtls_decompiled/session_x/uri_y/String.java",
+                    "uri": proxy_common::test_util::cached_document_uri(DECOMPILED_DIR),
                     "text": "id"
                 }
             }

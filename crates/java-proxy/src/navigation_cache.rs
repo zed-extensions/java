@@ -84,18 +84,31 @@ mod tests {
     }
 
     #[test]
-    fn lifecycle_notifications_are_dropped() {
-        let cached = "file:///tmp/intellij_library_sources-501/k/String.java";
+    fn ordinary_documents_under_a_cache_named_project_are_forwarded() {
+        let uri = "file:///work/intellij_library_sources/src/String.java";
         assert_eq!(
-            route_foreign(&message("textDocument/didOpen", cached, None), DIR),
+            route_foreign(&message("textDocument/didOpen", uri, None), DIR),
+            None
+        );
+        assert_eq!(
+            route_foreign(&message("textDocument/hover", uri, Some(7)), DIR),
+            None
+        );
+    }
+
+    #[test]
+    fn lifecycle_notifications_are_dropped() {
+        let cached = proxy_common::test_util::cached_document_uri(DIR);
+        assert_eq!(
+            route_foreign(&message("textDocument/didOpen", &cached, None), DIR),
             Some(Foreign::Drop)
         );
         assert!(is_lifecycle_notification_in(
-            &message("textDocument/didClose", cached, None),
+            &message("textDocument/didClose", &cached, None),
             DIR
         ));
         assert!(!is_lifecycle_notification_in(
-            &message("textDocument/hover", cached, Some(1)),
+            &message("textDocument/hover", &cached, Some(1)),
             DIR
         ));
         assert_eq!(
@@ -109,8 +122,8 @@ mod tests {
 
     #[test]
     fn requests_get_empty_responses() {
-        let cached = "file:///work/intellij_library_sources/k/java/lang/String.java";
-        let respond = |method: &str| match route_foreign(&message(method, cached, Some(7)), DIR) {
+        let cached = proxy_common::test_util::cached_document_uri(DIR);
+        let respond = |method: &str| match route_foreign(&message(method, &cached, Some(7)), DIR) {
             Some(Foreign::Respond(response)) => response["result"].clone(),
             other => panic!("unexpected {other:?}"),
         };

@@ -25,38 +25,54 @@ use std::{future::Future, io, path::Path, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    time::timeout,
+    task::JoinSet,
+    time::sleep,
 };
 
 const ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
 
-pub async fn start<F: Future<Output = io::Result<u16>> + Send>(
+pub async fn start<F: Future<Output = io::Result<u16>> + Send + 'static>(
     adapter_port: u16,
-    mut reopen: impl FnMut() -> F + Send + 'static,
+    reopen: impl FnMut() -> F + Send + 'static,
 ) -> io::Result<u16> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let port = listener.local_addr()?.port();
-    tokio::spawn(async move {
-        let Ok(Ok((first, _))) = timeout(ACCEPT_TIMEOUT, listener.accept()).await else {
-            return;
-        };
-        spawn_session(first, adapter_port);
-        while let Ok((editor, _)) = listener.accept().await {
-            match reopen().await {
-                Ok(port) => spawn_session(editor, port),
-                Err(error) => lsp_warn!("IntelliJ debug relay cannot restart the session: {error}"),
-            }
-        }
-    });
+    tokio::spawn(serve(listener, adapter_port, reopen, ACCEPT_TIMEOUT));
     Ok(port)
 }
 
-fn spawn_session(editor: TcpStream, port: u16) {
-    tokio::spawn(async move {
-        if let Err(error) = relay_session(editor, port).await {
-            lsp_warn!("IntelliJ debug session relay ended: {error}");
+async fn serve<F: Future<Output = io::Result<u16>>>(
+    listener: TcpListener,
+    adapter_port: u16,
+    mut reopen: impl FnMut() -> F,
+    idle_timeout: Duration,
+) {
+    let mut first_port = Some(adapter_port);
+    let mut sessions = JoinSet::new();
+    loop {
+        tokio::select! {
+            connection = listener.accept() => {
+                let Ok((editor, _)) = connection else { return };
+                let port = match first_port.take() {
+                    Some(port) => port,
+                    None => match reopen().await {
+                        Ok(port) => port,
+                        Err(error) => {
+                            lsp_warn!("IntelliJ debug relay cannot restart the session: {error}");
+                            continue;
+                        }
+                    },
+                };
+                sessions.spawn(relay_session(editor, port));
+            }
+            Some(result) = sessions.join_next(), if !sessions.is_empty() => {
+                if let Ok(Err(error)) = result {
+                    lsp_warn!("IntelliJ debug session relay ended: {error}");
+                }
+            }
+            _ = sleep(idle_timeout), if sessions.is_empty() => return,
         }
-    });
+    }
 }
 
 async fn relay_session(mut editor: TcpStream, adapter_port: u16) -> io::Result<()> {
@@ -180,6 +196,7 @@ fn adapter_path(path: &str, root: Option<&Path>) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+    use tokio::time::timeout;
 
     fn rewrite_to_editor(mut message: Value) -> Value {
         rewrite_sources(&mut message, &mut |path| editor_path(path, None));
@@ -258,6 +275,35 @@ mod tests {
                 assert_eq!(parse_lsp_content(&received).unwrap()["body"]["stackFrames"][0]["source"]["path"], "/p/App.java");
             }
         }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn relay_releases_its_port_only_after_the_last_session_is_idle() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let relay = listener.local_addr().unwrap();
+        let adapter = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = adapter.local_addr().unwrap().port();
+        let idle = Duration::from_millis(40);
+        let task = tokio::spawn(serve(
+            listener,
+            port,
+            move || std::future::ready(Ok(port)),
+            idle,
+        ));
+        let first = TcpStream::connect(relay).await.unwrap();
+        let (first_adapter, _) = adapter.accept().await.unwrap();
+        sleep(idle * 2).await;
+        let second = TcpStream::connect(relay).await.unwrap();
+        let (second_adapter, _) = adapter.accept().await.unwrap();
+        drop((first, first_adapter));
+        sleep(idle * 2).await;
+        assert!(!task.is_finished());
+        drop((second, second_adapter));
+        timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(TcpStream::connect(relay).await.is_err());
     }
 
     #[test]

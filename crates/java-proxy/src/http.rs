@@ -78,7 +78,7 @@ impl Channel {
     }
 }
 
-pub(crate) async fn serve<B: Backend>(listener: TcpListener, channel: Channel) {
+pub(crate) async fn serve<B: Backend>(listener: &TcpListener, channel: Channel) {
     let mut handlers = JoinSet::new();
     loop {
         tokio::select! {

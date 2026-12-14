@@ -15,4 +15,5 @@ tokio = { version = "1", features = ["rt", "io-std", "io-util", "macros", "net",
 libc = "0.2"
 
 [dev-dependencies]
+proxy-common = { workspace = true, features = ["test-util"] }
 tokio = { version = "1", features = ["test-util"] }

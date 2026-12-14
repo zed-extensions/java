@@ -7,6 +7,7 @@ pub mod user_temp;
 use http::Channel;
 use proxy_common::{
     contract::{JavaServer, ProxyRequest},
+    fs::{write_atomically, WriteOptions},
     platform::{monitor_parent, stop_child},
     FrameWriter, PendingResponses,
 };
@@ -15,7 +16,7 @@ use std::{
     env, fs,
     future::Future,
     io,
-    path::Path,
+    path::{Path, PathBuf},
     pin::Pin,
     process::{self, Stdio},
     sync::Arc,
@@ -29,6 +30,40 @@ use tokio::{
 };
 
 const DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+
+struct PortRegistration {
+    path: PathBuf,
+    port: String,
+    lock: fs::File,
+}
+
+impl PortRegistration {
+    fn publish(workdir: &Path, name: &str, port: u16) -> io::Result<Self> {
+        let path = workdir.join("proxy").join(name);
+        // Every process must lock the same inode across registration replacements.
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(workdir.join(".proxy-ports.lock"))?;
+        let port = port.to_string();
+        lock.lock()?;
+        write_atomically(&path, port.as_bytes(), WriteOptions::default())?;
+        lock.unlock()?;
+        Ok(Self { path, port, lock })
+    }
+}
+
+impl Drop for PortRegistration {
+    fn drop(&mut self) {
+        if self.lock.lock().is_ok()
+            && fs::read_to_string(&self.path).is_ok_and(|current| current == self.port)
+        {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
 pub struct Routers {
     pub input: Pin<Box<dyn Future<Output = ()> + Send>>,
     pub output: JoinHandle<()>,
@@ -105,9 +140,7 @@ async fn run_proxy<B: Backend>(
     let parent = monitor_parent();
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
-    let port_dir = Path::new(workdir).join("proxy");
-    fs::create_dir_all(&port_dir)?;
-    let port_file = port_dir.join(&proxy_id);
+    fs::create_dir_all(workdir)?;
 
     #[cfg(windows)]
     let mut cmd = if bin.ends_with(".bat") || bin.ends_with(".cmd") {
@@ -133,10 +166,13 @@ async fn run_proxy<B: Backend>(
         B::SERVER,
         child.id().unwrap()
     );
-    if let Err(error) = fs::write(&port_file, port.to_string()) {
-        let _ = stop_child(&mut child).await;
-        return Err(error);
-    }
+    let _registration = match PortRegistration::publish(Path::new(workdir), &proxy_id, port) {
+        Ok(registration) => registration,
+        Err(error) => {
+            let _ = stop_child(&mut child).await;
+            return Err(error);
+        }
+    };
     lsp_info!("HTTP server listening on 127.0.0.1:{port}");
 
     let (child_stdin, mut child_writer_task) = FrameWriter::start(child.stdin.take().unwrap());
@@ -163,7 +199,7 @@ async fn run_proxy<B: Backend>(
         status = child.wait() => Some(status),
         _ = parent => None,
         _ = input => None,
-        _ = http::serve::<B>(listener, channel) => None,
+        _ = http::serve::<B>(&listener, channel) => None,
         _ = &mut child_writer_task => None,
         _ = &mut server_pump => None,
         _ = &mut *output_task => None,
@@ -192,6 +228,22 @@ async fn run_proxy<B: Backend>(
         stop_pump.abort();
         cleanup.await;
     }
-    let _ = fs::remove_file(port_file);
     status.map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exiting_proxy_preserves_the_replacement_registration() {
+        let dir = proxy_common::test_util::unique_temp_dir("proxy-restart");
+        let first = PortRegistration::publish(&dir, "workspace", 41001).unwrap();
+        let second = PortRegistration::publish(&dir, "workspace", 41002).unwrap();
+        drop(first);
+        assert_eq!(fs::read_to_string(&second.path).unwrap(), "41002");
+        drop(second);
+        assert!(!dir.join("proxy/workspace").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
 }
