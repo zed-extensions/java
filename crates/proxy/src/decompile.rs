@@ -133,8 +133,7 @@ impl ClassContentFetcher for JdtlsFetcher {
     }
 
     fn cancel(&self, request_id: &Value) {
-        self.pending.remove(request_id);
-        self.writer.cancel(request_id);
+        self.pending.cancel(request_id);
     }
 }
 
@@ -956,7 +955,76 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use std::thread;
+    use tokio::io::{duplex, AsyncReadExt};
     use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn canceling_a_queued_class_fetch_withdraws_it_without_a_wire_cancellation() {
+        let (sink, mut reader) = duplex(1);
+        let (writer, task) = FrameWriter::start(sink);
+        writer.send_raw(b"busy".to_vec()).await.unwrap();
+        assert_eq!(reader.read_u8().await.unwrap(), b'b');
+
+        let fetcher = JdtlsFetcher {
+            writer,
+            pending: Arc::default(),
+        };
+        let id = json!("queued-fetch");
+        let mut fetch = fetcher.fetch("jdt://example", id.clone());
+        tokio::select! {
+            biased;
+            _ = &mut fetch => panic!("queued fetch completed"),
+            _ = std::future::ready(()) => {}
+        }
+        fetcher.cancel(&id);
+        assert!(fetch.await.is_none());
+        assert!(!fetcher.pending.route(&json!({ "id": id, "result": null })));
+        fetcher.writer.close();
+        let mut remaining = Vec::new();
+        reader.read_to_end(&mut remaining).await.unwrap();
+        assert_eq!(remaining, b"usy");
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn canceling_a_started_class_fetch_sends_one_cancellation() {
+        let (sink, mut reader) = duplex(1);
+        let (writer, task) = FrameWriter::start(sink);
+        let fetcher = JdtlsFetcher {
+            writer,
+            pending: Arc::default(),
+        };
+        let id = json!("started-fetch");
+        let uri = "jdt://example";
+        let mut fetch = fetcher.fetch(uri, id.clone());
+        let first = tokio::select! {
+            _ = &mut fetch => panic!("fetch completed before receiving a reply"),
+            byte = reader.read_u8() => byte.unwrap(),
+        };
+        fetcher.cancel(&id);
+        fetcher.cancel(&id);
+        assert!(fetch.await.is_none());
+        fetcher.writer.close();
+        let mut bytes = vec![first];
+        reader.read_to_end(&mut bytes).await.unwrap();
+        let mut frames = proxy_common::LspReader::new(bytes.as_slice());
+        let request = frames.read_message().unwrap().unwrap();
+        let request = proxy_common::parse_lsp_content(&request).unwrap();
+        assert_eq!(request["id"], id);
+        assert_eq!(request["method"], "java/classFileContents");
+        let cancel = frames.read_message().unwrap().unwrap();
+        assert_eq!(
+            proxy_common::parse_lsp_content(&cancel).unwrap(),
+            json!({
+                "jsonrpc": "2.0", "method": "$/cancelRequest", "params": { "id": id }
+            })
+        );
+        assert!(frames.read_message().unwrap().is_none());
+        let late = json!({ "id": id, "result": "class Example {}" });
+        assert!(fetcher.pending.route(&late));
+        assert!(!fetcher.pending.route(&late));
+        task.await.unwrap().unwrap();
+    }
 
     struct FakeFetcher {
         calls: AtomicUsize,

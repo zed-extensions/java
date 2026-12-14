@@ -35,28 +35,35 @@ impl PendingResponses {
         let frame = crate::encode_lsp(&serde_json::json!({
             "jsonrpc": "2.0", "id": id, "method": method, "params": params
         }));
+        let (start_write, mut started) = oneshot::channel();
         let exchange = async {
             let reply = tokio::select! {
-                result = writer.write(frame.into_bytes()) => {
-                    result?;
+                result = &mut response => result,
+                written = writer.write_frame(frame.into_bytes(), Some(start_write)) => {
+                    written?;
                     response.await
                 }
-                result = &mut response => result,
             };
-            reply.map_err(|_| Error::new(ErrorKind::BrokenPipe, "request closed"))
+            reply.map_err(|_| Error::new(ErrorKind::Interrupted, "request canceled"))
         };
-        match tokio::time::timeout(timeout, exchange).await {
-            Ok(Ok(response)) => Ok(response),
-            Ok(Err(error)) => {
-                self.remove(&id);
-                Err(error)
-            }
-            Err(_) => {
-                self.remove(&id);
-                writer.cancel(&id);
-                Err(ErrorKind::TimedOut.into())
+        let error = match tokio::time::timeout(timeout, exchange).await {
+            Ok(Ok(response)) => return Ok(response),
+            Ok(Err(error)) => error,
+            Err(_) => ErrorKind::TimedOut.into(),
+        };
+        started.close();
+        let dispatched = started.try_recv().is_ok();
+        {
+            let mut state = self.state.lock().unwrap();
+            state.pending.remove(&id);
+            if !dispatched {
+                state.owned.remove(&id);
             }
         }
+        if dispatched && matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::Interrupted) {
+            writer.cancel(&id);
+        }
+        Err(error)
     }
 
     pub fn register(&self, id: Value) -> oneshot::Receiver<Value> {
@@ -67,7 +74,8 @@ impl PendingResponses {
         receiver
     }
 
-    pub fn remove(&self, id: &Value) {
+    /// Dropping the reply sender wakes the request so it can withdraw or cancel its frame.
+    pub fn cancel(&self, id: &Value) {
         let mut state = self.state.lock().unwrap();
         state.pending.remove(id);
     }
@@ -107,6 +115,88 @@ impl PendingResponses {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::{io::ErrorKind, time::Duration};
+    use tokio::io::{duplex, AsyncReadExt};
+
+    async fn assert_unsent_timeout_releases_id(fill_queue: bool) {
+        let (sink, mut reader) = duplex(1);
+        let (writer, task) = crate::FrameWriter::start(sink);
+        writer.send_raw(b"busy".to_vec()).await.unwrap();
+        assert_eq!(reader.read_u8().await.unwrap(), b'b');
+        let filler = json!({ "jsonrpc": "2.0", "method": "test/notification" });
+        let mut expected = b"usy".to_vec();
+        if fill_queue {
+            while writer.try_notify(&filler) {
+                expected.extend(crate::encode_lsp(&filler).bytes());
+            }
+        }
+
+        let pending = PendingResponses::new();
+        let id = json!("unsent");
+        let error = pending
+            .request(
+                &writer,
+                id.clone(),
+                "test/request",
+                Value::Null,
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        assert!(!pending.route(&json!({ "id": id, "result": null })));
+        writer.close();
+        let mut received = Vec::new();
+        reader.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, expected);
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timeout_before_queue_admission_releases_id() {
+        assert_unsent_timeout_releases_id(true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timeout_while_queued_releases_id_and_skips_request() {
+        assert_unsent_timeout_releases_id(false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timeout_during_write_finishes_frame_cancels_and_swallows_late_reply() {
+        let (sink, mut reader) = duplex(1);
+        let (writer, task) = crate::FrameWriter::start(sink);
+        let pending = PendingResponses::new();
+        let id = json!("started");
+        let error = pending
+            .request(
+                &writer,
+                id.clone(),
+                "test/request",
+                Value::Null,
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        writer.close();
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).await.unwrap();
+        let request =
+            json!({ "jsonrpc": "2.0", "method": "test/request", "id": id, "params": null });
+        let cancel =
+            json!({ "jsonrpc": "2.0", "method": "$/cancelRequest", "params": { "id": id } });
+        assert_eq!(
+            bytes,
+            [crate::encode_lsp(&request), crate::encode_lsp(&cancel)]
+                .concat()
+                .as_bytes()
+        );
+        let late_reply = json!({ "id": id, "result": null });
+        assert!(pending.route(&late_reply));
+        assert!(!pending.route(&late_reply));
+        task.await.unwrap().unwrap();
+    }
 
     #[test]
     fn routes_each_pending_response_once() {
@@ -125,7 +215,7 @@ mod tests {
         let pending = PendingResponses::new();
         let retired = json!("proxy-owned-late");
         pending.register(retired.clone());
-        pending.remove(&retired);
+        pending.cancel(&retired);
 
         let response = json!({
             "jsonrpc": "2.0",
@@ -164,7 +254,7 @@ mod tests {
         for id in 0..=1024 {
             let id = json!(format!("proxy-owned-{id}"));
             pending.register(id.clone());
-            pending.remove(&id);
+            pending.cancel(&id);
         }
 
         assert!(pending.route(&json!({

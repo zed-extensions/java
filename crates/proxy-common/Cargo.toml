@@ -20,6 +20,9 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1", default-features = false, features = ["io-util", "rt", "sync", "time", "process", "macros"], optional = true }
 
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
 [target."cfg(unix)".dependencies]
 libc = "0.2"
 

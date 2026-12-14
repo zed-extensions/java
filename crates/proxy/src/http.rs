@@ -9,6 +9,7 @@ const MAX_HTTP_HANDLERS: usize = 64;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const BUILD_TIMEOUT: Duration = Duration::from_secs(300);
+const RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Deserialize)]
 struct HttpBody {
@@ -180,8 +181,11 @@ async fn write_response(stream: &mut (impl AsyncWrite + Unpin), response: &Value
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
         resp_body.len()
     );
-    let _ = stream.write_all(http_resp.as_bytes()).await;
-    let _ = stream.write_all(&resp_body).await;
+    let _ = tokio::time::timeout(RESPONSE_WRITE_TIMEOUT, async {
+        stream.write_all(http_resp.as_bytes()).await?;
+        stream.write_all(&resp_body).await
+    })
+    .await;
 }
 
 #[cfg(test)]
@@ -281,6 +285,24 @@ mod tests {
             response["error"]["message"],
             "Request to language server timed out after 5000ms."
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_response_releases_its_handler() {
+        let mut exchange = HttpExchange::start("textDocument/hover", Value::Null).await;
+        let request = exchange.next_lsp_message().await;
+        let response = json!({ "id": request["id"], "result": "x".repeat(8192) });
+        assert!(exchange.pending.route(&response));
+
+        // Wait until the handler has begun writing, then leave the response unread.
+        assert_eq!(exchange.client.read_u8().await.unwrap(), b'H');
+        tokio::time::timeout(
+            RESPONSE_WRITE_TIMEOUT + Duration::from_secs(1),
+            exchange.handler,
+        )
+        .await
+        .expect("stalled response kept its handler")
+        .unwrap();
     }
 
     #[test]
