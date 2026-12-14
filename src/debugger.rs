@@ -1,16 +1,13 @@
 use std::{
     collections::HashMap,
-    fs,
     path::{Path, PathBuf},
 };
 
+use proxy_common::contract::JavaServer;
 use serde::{Deserialize, Serialize};
 use zed_extension_api::{
-    self as zed, DownloadedFileType, LanguageServerId, LanguageServerInstallationStatus,
-    TcpArgumentsTemplate, Worktree, download_file,
-    http_client::{HttpMethod, HttpRequest, fetch},
+    self as zed, LanguageServerId, TcpArgumentsTemplate, Worktree,
     serde_json::{self, Value, json},
-    set_language_server_installation_status,
 };
 
 use crate::{
@@ -19,9 +16,8 @@ use crate::{
     lsp,
     test_debugger::TestTarget,
     util::{
-        ArgsStringOrList, create_path_if_not_exists, get_curr_dir, path_to_file_uri,
-        path_to_string, record_successful_update_check, should_use_local_or_download,
-        update_check_path,
+        ArgsStringOrList, download_jar, get_curr_dir, is_jar, newest_entry, path_to_file_uri,
+        should_use_local_or_download,
     },
 };
 
@@ -136,29 +132,17 @@ const BUILD_SUCCEEDED: u64 = 1;
 
 const DEBUGGER_INSTALL_PATH: &str = "debugger";
 
-const JAVA_DEBUG_PLUGIN_FORK_URL: &str = "https://github.com/zed-industries/java-debug/releases/download/0.53.2/com.microsoft.java.debug.plugin-0.53.2.jar";
+/// The zed-industries fork of java-debug the extension is built against.
+const DEBUGGER_VERSION: &str = "0.53.2";
+const DEBUGGER_ARTIFACT: &str = "com.microsoft.java.debug.plugin";
 
-const MAVEN_METADATA_URL: &str = "https://repo1.maven.org/maven2/com/microsoft/java/com.microsoft.java.debug.plugin/maven-metadata.xml";
-
-fn find_latest_local_debugger() -> Option<PathBuf> {
-    let prefix = get_curr_dir().ok()?.join(DEBUGGER_INSTALL_PATH);
-    fs::read_dir(&prefix)
-        .map(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .map(|entry| entry.path())
-                .filter(|path| {
-                    path.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("jar")
-                })
-                .filter_map(|path| {
-                    let created_time = fs::metadata(&path).and_then(|meta| meta.created()).ok()?;
-                    Some((path, created_time))
-                })
-                .max_by_key(|&(_, time)| time)
-                .map(|(path, _)| path)
-        })
-        .ok()
-        .flatten()
+/// Connection to a debug adapter listening on `port` on the local machine.
+pub fn localhost_port(port: u16) -> TcpArgumentsTemplate {
+    TcpArgumentsTemplate {
+        host: None,
+        port: Some(port),
+        timeout: None,
+    }
 }
 
 pub struct Debugger {
@@ -172,156 +156,30 @@ impl Debugger {
 
     fn get_or_download_fork(
         &mut self,
-        _language_server_id: &LanguageServerId,
-    ) -> zed::Result<PathBuf> {
-        let prefix = get_curr_dir()
-            .map_err(|err| format!("Failed to get extension directory for debugger: {err}"))?
-            .join(DEBUGGER_INSTALL_PATH);
-        let artifact = "com.microsoft.java.debug.plugin";
-        let latest_version = "0.53.2";
-        let jar_name = format!("{artifact}-{latest_version}.jar");
-        let jar_path = prefix.join(&jar_name);
-
-        if let Some(path) = &self.plugin_path
-            && fs::metadata(path).is_ok_and(|stat| stat.is_file())
-            && path.ends_with(jar_name)
-        {
-            return Ok(path.clone());
-        }
-
-        if fs::metadata(&jar_path).is_ok_and(|stat| stat.is_file()) {
-            self.plugin_path = Some(jar_path.clone());
-            return Ok(jar_path);
-        }
-
-        create_path_if_not_exists(&prefix)
-            .map_err(|err| format!("Failed to create debugger directory '{prefix:?}': {err}"))?;
-
-        download_file(
-            JAVA_DEBUG_PLUGIN_FORK_URL,
-            &path_to_string(jar_path.clone())
-                .map_err(|err| format!("Invalid debugger jar path {jar_path:?}: {err}"))?,
-            DownloadedFileType::Uncompressed,
-        )
-        .map_err(|err| {
-            format!("Failed to download java-debug fork from {JAVA_DEBUG_PLUGIN_FORK_URL}: {err}")
-        })?;
-
-        let _ = record_successful_update_check(
-            &update_check_path(DEBUGGER_INSTALL_PATH),
-            latest_version,
-        );
-
-        self.plugin_path = Some(jar_path.clone());
-        Ok(jar_path)
-    }
-
-    #[allow(unused)]
-    fn get_or_download_latest_official(
-        &mut self,
         language_server_id: &LanguageServerId,
     ) -> zed::Result<PathBuf> {
-        let prefix = get_curr_dir()
-            .map_err(|err| format!("Failed to get extension directory for debugger: {err}"))?
-            .join(DEBUGGER_INSTALL_PATH);
-
+        let jar_name = format!("{DEBUGGER_ARTIFACT}-{DEBUGGER_VERSION}.jar");
         if let Some(path) = &self.plugin_path
-            && fs::metadata(path).is_ok_and(|stat| stat.is_file())
+            && path.is_file()
+            && path.ends_with(&jar_name)
         {
             return Ok(path.clone());
         }
 
-        set_language_server_installation_status(
+        let prefix = get_curr_dir()
+            .map_err(|err| format!("Failed to get extension directory for debugger: {err}"))?
+            .join(DEBUGGER_INSTALL_PATH);
+        let downloaded = !prefix.join(&jar_name).is_file();
+        let jar_path = download_jar(
             language_server_id,
-            &LanguageServerInstallationStatus::CheckingForUpdate,
-        );
-
-        let res = fetch(
-            &HttpRequest::builder()
-                .method(HttpMethod::Get)
-                .url(MAVEN_METADATA_URL)
-                .build()?,
-        );
-
-        // Maven loves to be down, trying to resolve it gracefully
-        if let Err(err) = &res {
-            if !fs::metadata(&prefix).is_ok_and(|stat| stat.is_dir()) {
-                return Err(err.to_owned());
-            }
-
-            println!("Could not fetch debugger: {err}\nFalling back to local version.");
-
-            let exists = fs::read_dir(&prefix)
-                .ok()
-                .and_then(|dir| dir.last().map(|v| v.ok()))
-                .flatten();
-
-            if let Some(file) = exists {
-                if !file.metadata().is_ok_and(|stat| stat.is_file()) {
-                    return Err(err.to_owned());
-                }
-
-                if !file
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| name.ends_with(".jar"))
-                {
-                    return Err(err.to_owned());
-                }
-
-                let jar_path = prefix.join(file.file_name());
-                self.plugin_path = Some(jar_path.clone());
-
-                return Ok(jar_path);
-            }
-        }
-
-        let xml = String::from_utf8(res?.body).map_err(|err| {
-            format!("Failed to get string from Maven metadata response body: {err}")
-        })?;
-
-        let start_tag = "<latest>";
-        let end_tag = "</latest>";
-
-        let latest_version = xml
-            .split_once(start_tag)
-            .and_then(|(_, rest)| rest.split_once(end_tag))
-            .map(|(content, _)| content.trim())
-            .ok_or(format!(
-                "Failed to parse maven-metadata.xml response: {xml}"
-            ))?;
-
-        let artifact = "com.microsoft.java.debug.plugin";
-
-        let jar_name = format!("{artifact}-{latest_version}.jar");
-        let jar_path = prefix.join(&jar_name);
-
-        if !fs::metadata(&jar_path).is_ok_and(|stat| stat.is_file()) {
-            if let Err(err) = fs::remove_dir_all(&prefix) {
-                println!("failed to remove directory entry: {err}");
-            }
-
-            set_language_server_installation_status(
-                language_server_id,
-                &LanguageServerInstallationStatus::Downloading,
-            );
-            create_path_if_not_exists(&prefix)?;
-
-            let url = format!(
-                "https://repo1.maven.org/maven2/com/microsoft/java/{artifact}/{latest_version}/{jar_name}"
-            );
-
-            download_file(
-                url.as_str(),
-                &path_to_string(&jar_path)?,
-                DownloadedFileType::Uncompressed,
-            )
-            .map_err(|err| format!("Failed to download {url}: {err}"))?;
-
-            let _ = record_successful_update_check(
-                &update_check_path(DEBUGGER_INSTALL_PATH),
-                latest_version,
-            );
+            &prefix,
+            &jar_name,
+            &format!(
+                "https://github.com/zed-industries/java-debug/releases/download/{DEBUGGER_VERSION}/{jar_name}"
+            ),
+        )?;
+        if downloaded {
+            self.record_update_check(DEBUGGER_VERSION);
         }
 
         self.plugin_path = Some(jar_path.clone());
@@ -329,18 +187,15 @@ impl Debugger {
     }
 
     pub fn start_session(&self, workspace: &str) -> zed::Result<TcpArgumentsTemplate> {
-        let port = lsp::request::<u16>(
+        let port = lsp::execute_command::<u16>(
+            JavaServer::Jdtls,
             workspace,
-            "workspace/executeCommand",
-            json!({ "command": "vscode.java.startDebugSession" }),
+            "vscode.java.startDebugSession",
+            None,
         )
         .map_err(|err| format!("Failed to start debug session via LSP: {err}"))?;
 
-        Ok(TcpArgumentsTemplate {
-            host: None,
-            port: Some(port),
-            timeout: None,
-        })
+        Ok(localhost_port(port))
     }
 
     pub fn inject_config(
@@ -383,10 +238,11 @@ impl Debugger {
                     connection = Some(template);
                     Ok(json!(ports.result_port))
                 } else {
-                    lsp::request(
+                    lsp::execute_command(
+                        JavaServer::Jdtls,
                         &workspace_folder,
-                        "workspace/executeCommand",
-                        json!({ "command": command, "arguments": arguments }),
+                        command,
+                        Some(arguments),
                     )
                 }
             })?;
@@ -417,10 +273,11 @@ impl Debugger {
         };
         let file_launch = test_launch
             || config.prepare_main_file(|command, arguments| {
-                lsp::request(
+                lsp::execute_command(
+                    JavaServer::Jdtls,
                     &workspace_folder,
-                    "workspace/executeCommand",
-                    json!({ "command": command, "arguments": arguments }),
+                    command,
+                    Some(arguments),
                 )
             })?;
 
@@ -600,17 +457,10 @@ fn test_arguments(
 
 impl Downloadable for Debugger {
     const INSTALL_PATH: &'static str = DEBUGGER_INSTALL_PATH;
+    const PINNED_VERSION: Option<&'static str> = Some(DEBUGGER_VERSION);
 
     fn find_local(&self) -> Option<PathBuf> {
-        find_latest_local_debugger()
-    }
-
-    fn loaded(&self) -> bool {
-        self.plugin_path.is_some()
-    }
-
-    fn fetch_latest_version(&self, _worktree: &Worktree) -> zed::Result<String> {
-        Ok("0.53.2".to_string())
+        newest_entry(&get_curr_dir().ok()?.join(DEBUGGER_INSTALL_PATH), is_jar)
     }
 
     fn download(

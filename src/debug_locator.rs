@@ -1,5 +1,7 @@
 use zed_extension_api::{self as zed, serde_json::json};
 
+use crate::intellij_debug::JVM_ADAPTER;
+
 const RUNNABLE_ENV: &str = "ZED_JAVA_RUNNABLE";
 const MAIN_CLASS_ENV: &str = "ZED_JAVA_MAIN_CLASS";
 
@@ -31,6 +33,30 @@ impl JavaRunnable {
                 "request": "launch",
                 "mainFile": "$ZED_FILE",
             })),
+            // `mainClass` from the optional package/class captures; empty
+            // parts are normalized in `intellij_debug::prepare_config`.
+            (Self::Main, JVM_ADAPTER) => Some(json!({
+                "request": "launch",
+                "mainClass": "${ZED_CUSTOM_java_package_name:}.${ZED_CUSTOM_java_class_name:}",
+                "file": "$ZED_FILE",
+            })),
+            // Resolved through the server at launch (`intellij_debug::resolve_gutter_test`).
+            (Self::TestMethod | Self::TestClass, JVM_ADAPTER) => {
+                let (kind, name) = if self == Self::TestMethod {
+                    ("method", "$ZED_CUSTOM_java_method_name")
+                } else {
+                    ("class", "$ZED_CUSTOM_java_class_name")
+                };
+                Some(json!({
+                    "request": "launch",
+                    "zedTest": {
+                        "file": "$ZED_FILE",
+                        "row": "$ZED_ROW",
+                        "kind": kind,
+                        "name": name,
+                    },
+                }))
+            }
             (Self::Main, "Metals") => Some(json!({
                 "request": "launch",
                 "path": "$ZED_FILE",
@@ -242,9 +268,47 @@ mod tests {
 
     #[test]
     fn unsupported_adapters_do_not_receive_java_configuration() {
-        for adapter in ["IntelliJ", "Python", ""] {
+        for adapter in ["CodeLLDB", "Python", ""] {
             assert!(JavaRunnable::Main.debug_config(adapter).is_none());
             assert!(create_scenario(main_task(), "Run Main".into(), adapter).is_none());
+        }
+    }
+
+    #[test]
+    fn intellij_main_runnable_names_the_class_and_file() {
+        let scenario = create_scenario(main_task(), "Run Main".into(), "intellij_jvm").unwrap();
+        assert_eq!(scenario.adapter, "intellij_jvm");
+        let config: Value = from_str(&scenario.config).unwrap();
+        assert_eq!(config["request"], "launch");
+        assert_eq!(
+            config["mainClass"],
+            "${ZED_CUSTOM_java_package_name:}.${ZED_CUSTOM_java_class_name:}"
+        );
+        assert_eq!(config["file"], "$ZED_FILE");
+        // The main-class hint is consumed, never exposed as environment.
+        assert!(
+            config
+                .get("env")
+                .is_none_or(|env| env.get(MAIN_CLASS_ENV).is_none())
+        );
+    }
+
+    #[test]
+    fn intellij_test_runnables_defer_to_server_resolution() {
+        for (runnable, kind, name) in [
+            ("test-method", "method", "$ZED_CUSTOM_java_method_name"),
+            ("test-class", "class", "$ZED_CUSTOM_java_class_name"),
+        ] {
+            let mut task = main_task();
+            task.env = vec![(RUNNABLE_ENV.into(), runnable.into())];
+            let scenario = create_scenario(task, "Debug test".into(), "intellij_jvm").unwrap();
+            let config: Value = from_str(&scenario.config).unwrap();
+            assert_eq!(
+                config["zedTest"],
+                zed::serde_json::json!({
+                    "file": "$ZED_FILE", "row": "$ZED_ROW", "kind": kind, "name": name
+                })
+            );
         }
     }
 

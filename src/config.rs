@@ -1,8 +1,34 @@
 use std::path::Path;
 
-use zed_extension_api::{Os, Worktree, current_platform, serde_json::Value};
+use zed_extension_api::{
+    self as zed, LanguageServerId, Os, Worktree, current_platform,
+    serde_json::{Value, json},
+    settings::LspSettings,
+};
 
-use crate::util::expand_home_path;
+use crate::util::{expand_home_path, shell_env_var};
+
+/// The `lsp.<server>.settings` that apply to `worktree`.
+pub fn lsp_settings(language_server_id: &LanguageServerId, worktree: &Worktree) -> Option<Value> {
+    LspSettings::for_worktree(language_server_id.as_ref(), worktree)
+        .ok()
+        .and_then(|lsp_settings| lsp_settings.settings)
+}
+
+/// The `lsp.<server>.initialization_options` that apply to `worktree`, `{}`
+/// when unset.
+pub fn lsp_initialization_options(
+    language_server_id: &LanguageServerId,
+    worktree: &Worktree,
+) -> zed::Result<Value> {
+    LspSettings::for_worktree(language_server_id.as_ref(), worktree)
+        .map(|lsp_settings| {
+            lsp_settings
+                .initialization_options
+                .unwrap_or_else(|| json!({}))
+        })
+        .map_err(|err| format!("Failed to get LSP settings: {err}"))
+}
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum CheckUpdates {
@@ -29,14 +55,9 @@ pub fn get_java_home(configuration: &Option<Value>, worktree: &Worktree) -> Opti
     }
 
     // try to read the value from env
-    match worktree
-        .shell_env()
-        .into_iter()
-        .find(|(k, _)| k == "JAVA_HOME")
-    {
-        Some((_, value)) if !value.is_empty() => Some(value),
-        _ => None,
-    }
+    shell_env_var(&worktree.shell_env(), "JAVA_HOME")
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
 }
 
 fn configured_jdtls_data_directory(configuration: &Option<Value>) -> Result<Option<&str>, String> {
@@ -62,7 +83,7 @@ fn configured_jdtls_data_directory(configuration: &Option<Value>) -> Result<Opti
 /// Windows requires custom logic to recognize:
 /// - Drive paths: C:\... or C:/...
 /// - UNC paths: \\server\share\... or //server/share/..
-fn is_absolute_data_directory(path: &str, os: Os) -> bool {
+pub fn is_absolute_data_directory(path: &str, os: Os) -> bool {
     match os {
         Os::Windows => {
             let bytes = path.as_bytes();
@@ -77,13 +98,12 @@ fn is_absolute_data_directory(path: &str, os: Os) -> bool {
     }
 }
 
-fn validate_jdtls_data_directory(path: String, os: Os) -> Result<String, String> {
+/// `path` if it is absolute on `os`; `setting` names it in the error.
+fn require_absolute(setting: &str, path: String, os: Os) -> Result<String, String> {
     if is_absolute_data_directory(&path, os) {
         Ok(path)
     } else {
-        Err(format!(
-            "JDTLS data_directory must be an absolute path: {path}"
-        ))
+        Err(format!("{setting} must be an absolute path: {path}"))
     }
 }
 
@@ -98,7 +118,7 @@ pub fn get_jdtls_data_directory(
     let path = expand_home_path(worktree, data_directory.to_string())
         .map_err(|err| format!("Failed to expand JDTLS data_directory: {err}"))?;
 
-    validate_jdtls_data_directory(path, current_platform().0).map(Some)
+    require_absolute("JDTLS data_directory", path, current_platform().0).map(Some)
 }
 
 pub fn is_java_autodownload(configuration: &Option<Value>) -> bool {
@@ -170,20 +190,11 @@ pub fn jdtls_path_setting(
 }
 
 pub fn get_java_debug_jar(configuration: &Option<Value>, worktree: &Worktree) -> Option<String> {
-    if let Some(configuration) = configuration
-        && let Some(jar_path) = configuration
-            .pointer("/java_debug_jar")
-            .and_then(|x| x.as_str())
-    {
-        match expand_home_path(worktree, jar_path.to_string()) {
-            Ok(path) => return Some(path),
-            Err(err) => {
-                println!("{err}");
-            }
-        }
-    }
+    configured_path(configuration, worktree, "/java_debug_jar")
+}
 
-    None
+pub fn get_lsp_proxy_path(configuration: &Option<Value>, worktree: &Worktree) -> Option<String> {
+    configured_path(configuration, worktree, "/lsp_proxy_path")
 }
 
 /// Path to a local `gradle-lsp-bridge` binary, overriding the downloaded one.
@@ -191,20 +202,45 @@ pub fn get_gradle_bridge_path(
     configuration: &Option<Value>,
     worktree: &Worktree,
 ) -> Option<String> {
-    if let Some(configuration) = configuration
-        && let Some(bridge_path) = configuration
-            .pointer("/gradle_bridge_path")
-            .and_then(|x| x.as_str())
-    {
-        match expand_home_path(worktree, bridge_path.to_string()) {
-            Ok(path) => return Some(path),
-            Err(err) => {
-                println!("{err}");
-            }
+    configured_path(configuration, worktree, "/gradle_bridge_path")
+}
+
+/// Root of a local `intellij-server` installation (the directory containing
+/// `bin/intellij-server`), overriding the downloaded one.
+pub fn get_intellij_server_path(
+    configuration: &Option<Value>,
+    worktree: &Worktree,
+) -> Option<String> {
+    configured_path(configuration, worktree, "/intellij_server_path")
+}
+
+/// Parent directory for the IntelliJ server's per-worktree system
+/// directories (`<parent>/intellij-<worktree hash>`). Must be absolute: each
+/// server locks its system directory, so it can never be shared between
+/// worktrees.
+pub fn get_intellij_system_directory(
+    configuration: &Option<Value>,
+    worktree: &Worktree,
+) -> Result<Option<String>, String> {
+    configured_path(configuration, worktree, "/system_path")
+        .map(|path| require_absolute("IntelliJ system_path", path, current_platform().0))
+        .transpose()
+}
+
+/// The string setting at `pointer`, with `~` expanded.
+pub fn configured_path(
+    configuration: &Option<Value>,
+    worktree: &Worktree,
+    pointer: &str,
+) -> Option<String> {
+    let path = configuration.as_ref()?.pointer(pointer)?.as_str()?;
+    match expand_home_path(worktree, path.to_string()) {
+        Ok(path) => Some(path),
+        Err(err) => {
+            println!("{err}");
+            None
         }
     }
-
-    None
 }
 
 #[cfg(test)]
@@ -215,7 +251,7 @@ mod tests {
 
     use super::{
         configured_jdtls_data_directory, is_absolute_data_directory, jdtls_string_setting,
-        validate_jdtls_data_directory,
+        require_absolute,
     };
 
     #[test]
@@ -273,11 +309,15 @@ mod tests {
     #[test]
     fn data_directory_validation_rejects_relative_paths() {
         assert_eq!(
-            validate_jdtls_data_directory("tmp/jdtls".to_string(), Os::Linux),
+            require_absolute("JDTLS data_directory", "tmp/jdtls".to_string(), Os::Linux),
             Err("JDTLS data_directory must be an absolute path: tmp/jdtls".to_string())
         );
         assert_eq!(
-            validate_jdtls_data_directory(r"Opt\zed-jdtls".to_string(), Os::Windows),
+            require_absolute(
+                "JDTLS data_directory",
+                r"Opt\zed-jdtls".to_string(),
+                Os::Windows
+            ),
             Err(r"JDTLS data_directory must be an absolute path: Opt\zed-jdtls".to_string())
         );
     }

@@ -7,6 +7,7 @@ license = "Apache-2.0"
 publish = false
 
 [features]
+test-util = []
 tokio = ["dep:tokio"]
 
 [lib]
@@ -14,6 +15,8 @@ name = "proxy_common"
 path = "src/lib.rs"
 
 [dependencies]
+hex = "0.4"
+sha1 = "0.10"
 memchr = "2"
 percent-encoding = "2.3"
 serde = { version = "1.0", features = ["derive"] }

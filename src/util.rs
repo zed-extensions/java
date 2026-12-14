@@ -1,18 +1,18 @@
-use percent_encoding::utf8_percent_encode;
+use proxy_common::fs::{WriteOptions, write_atomically};
 use regex::Regex;
 use serde::{Deserialize, Serialize, Serializer};
 use std::{
     env::current_dir,
-    fs::{self, OpenOptions},
-    io::Write,
+    fs,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 use zed_extension_api::{
-    self as zed, Architecture, Command, DownloadedFileType, LanguageServerId, Os, Worktree,
-    current_platform,
+    self as zed, Architecture, Command, DownloadedFileType, LanguageServerId,
+    LanguageServerInstallationStatus, Os, Worktree, current_platform,
     http_client::{HttpMethod, HttpRequest, fetch},
     serde_json::Value,
+    set_language_server_installation_status,
 };
 
 use crate::{
@@ -132,53 +132,19 @@ fn record_successful_update_check_at(
     };
     let contents = serde_json::to_vec(&record)
         .map_err(|err| format!("Failed to serialize update-check record: {err}"))?;
-    replace_update_check_record(update_check_path, &contents, now)
+    replace_update_check_record(update_check_path, &contents)
 }
 
-/// Write and sync a uniquely named temporary record before renaming it over the
-/// destination, preventing interrupted writes from leaving partial JSON.
-fn replace_update_check_record(
-    update_check_path: &Path,
-    contents: &[u8],
-    nonce: u64,
-) -> zed::Result<()> {
-    let file_name = update_check_path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(UPDATE_CHECK_MARKER);
-
-    for attempt in 0..16 {
-        let temporary_path =
-            update_check_path.with_file_name(format!("{file_name}.{nonce}.{attempt}.tmp"));
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary_path);
-        let mut file = match file {
-            Ok(file) => file,
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => {
-                return Err(format!(
-                    "Failed to create temporary update-check record {temporary_path:?}: {err}"
-                ));
-            }
-        };
-
-        let result = file.write_all(contents).and_then(|_| file.sync_all());
-        drop(file);
-        let result = result.and_then(|_| fs::rename(&temporary_path, update_check_path));
-        if let Err(err) = result {
-            let _ = fs::remove_file(&temporary_path);
-            return Err(format!(
-                "Failed to replace update-check record {update_check_path:?}: {err}"
-            ));
-        }
-        return Ok(());
-    }
-
-    Err(format!(
-        "Failed to allocate a temporary update-check record for {update_check_path:?}"
-    ))
+/// Write and sync the record atomically, so an interrupted write never leaves
+/// partial JSON.
+fn replace_update_check_record(update_check_path: &Path, contents: &[u8]) -> zed::Result<()> {
+    let options = WriteOptions {
+        read_only: false,
+        sync: true,
+    };
+    write_atomically(update_check_path, contents, options).map_err(|err| {
+        format!("Failed to replace update-check record {update_check_path:?}: {err}")
+    })
 }
 
 /// Expand a leading Unix home-directory component using the worktree's shell environment.
@@ -203,6 +169,13 @@ fn expand_home(path: String, os: Os, home: impl FnOnce() -> Option<String>) -> z
         return Ok(home);
     }
     Ok(format!("{}{}", home.trim_end_matches('/'), &path[1..]))
+}
+
+/// The value of `key` in a worktree's shell environment.
+pub fn shell_env_var<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    env.iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.as_str())
 }
 
 /// Get the extension current directory
@@ -258,7 +231,7 @@ pub fn get_java_executable(
 
     // If the user has set the option, retrieve the latest version of Corretto (OpenJDK)
     if is_java_autodownload(configuration) {
-        let mut jdk = Jdk::new();
+        let mut jdk = Jdk;
         return Ok(jdk
             .get_bin_path(language_server_id, configuration, worktree)
             .map_err(|err| format!("Failed to auto-download JDK: {err}"))?
@@ -320,7 +293,7 @@ pub fn platform_exec_name(binary: &str) -> String {
 }
 
 /// The release-asset name and archive type for a downloaded native binary on the
-/// current platform, e.g. `java-lsp-proxy-darwin-aarch64.tar.gz`. The proxy and
+/// current platform, e.g. `jdtls-proxy-darwin-aarch64.tar.gz`. The proxy and
 /// the bridge ship per-platform assets under the same release with this naming;
 /// only `binary` differs.
 ///
@@ -440,12 +413,9 @@ pub fn get_latest_versions_from_tag(
 }
 
 fn github_token(shell_env: &[(String, String)]) -> Option<&str> {
-    ["GITHUB_TOKEN", "GH_TOKEN"].into_iter().find_map(|name| {
-        shell_env
-            .iter()
-            .find(|(key, value)| key == name && !value.is_empty())
-            .map(|(_, value)| value.as_str())
-    })
+    ["GITHUB_TOKEN", "GH_TOKEN"]
+        .into_iter()
+        .find_map(|name| shell_env_var(shell_env, name).filter(|value| !value.is_empty()))
 }
 
 fn get_tag_at(github_tags: &Value, index: usize) -> Option<&str> {
@@ -480,46 +450,163 @@ pub fn path_to_string<P: AsRef<Path>>(path: P) -> zed::Result<String> {
         .map_err(|_| PATH_TO_STR_ERROR.to_string())
 }
 
-/// Characters to percent-encode in the path component of a file:// URI.
-/// Encodes everything except characters that are valid unencoded in URI paths per RFC 3986.
-const PATH_ENCODE_SET: percent_encoding::AsciiSet = percent_encoding::NON_ALPHANUMERIC
-    .remove(b'/')
-    .remove(b':')
-    .remove(b'-')
-    .remove(b'.')
-    .remove(b'_')
-    .remove(b'~')
-    .remove(b'@');
-
-/// Converts a filesystem path to a `file://` URI with proper percent-encoding.
-///
-/// Handles both Unix (`/home/user/project`) and Windows (`C:\Users\user\project`) paths.
-///
-/// # Arguments
-///
-/// * `path` - The filesystem path to convert.
-///
-/// # Returns
-///
-/// A properly encoded `file://` URI string.
+/// Converts a host filesystem path (Unix or Windows) to a `file://` URI
+/// with proper percent-encoding.
 pub fn path_to_file_uri(path: &str) -> String {
-    let mut uri = String::with_capacity(path.len() + 8);
-    uri.push_str("file://");
-    if path.starts_with('/') {
-        uri.extend(utf8_percent_encode(path, &PATH_ENCODE_SET));
-    } else {
-        for chunk in path.split('\\') {
-            uri.push('/');
-            uri.extend(utf8_percent_encode(chunk, &PATH_ENCODE_SET));
-        }
+    proxy_common::uri::file_uri_from_path_string(path, !path.starts_with('/'))
+}
+
+/// Zed may open files from a proxy's navigation cache (any of `caches`) in
+/// their own single-file worktree; a server rooted there has no project.
+pub fn refuse_cache_worktree(
+    worktree: &Worktree,
+    caches: &[&str],
+    server: &str,
+) -> zed::Result<()> {
+    let root = worktree.root_path();
+    if caches
+        .iter()
+        .any(|cache| proxy_common::contract::in_navigation_cache(&root, cache))
+    {
+        return Err(format!(
+            "Not starting {server} for extracted library sources ({root})"
+        ));
     }
-    uri
+    Ok(())
+}
+
+/// Run an install step with the server showing "Downloading"; the status is
+/// cleared afterwards, whether the step succeeded or not.
+pub fn with_download_status<T>(
+    language_server_id: &LanguageServerId,
+    step: impl FnOnce() -> zed::Result<T>,
+) -> zed::Result<T> {
+    set_language_server_installation_status(
+        language_server_id,
+        &LanguageServerInstallationStatus::Downloading,
+    );
+    let result = step();
+    set_language_server_installation_status(
+        language_server_id,
+        &LanguageServerInstallationStatus::None,
+    );
+    result
+}
+
+/// The most recently created entry of `dir` that `keep` accepts.
+pub fn newest_entry(dir: &Path, keep: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| keep(path))
+        .filter_map(|path| {
+            let created = fs::metadata(&path).and_then(|meta| meta.created()).ok()?;
+            Some((path, created))
+        })
+        .max_by_key(|&(_, created)| created)
+        .map(|(path, _)| path)
+}
+
+/// Whether `path` is a `.jar` file.
+pub fn is_jar(path: &Path) -> bool {
+    path.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("jar")
+}
+
+/// Download the jar at `url` to `<prefix>/<jar_name>` unless it is there.
+pub fn download_jar(
+    language_server_id: &LanguageServerId,
+    prefix: &Path,
+    jar_name: &str,
+    url: &str,
+) -> zed::Result<PathBuf> {
+    let jar_path = prefix.join(jar_name);
+    if jar_path.is_file() {
+        return Ok(jar_path);
+    }
+    with_download_status(language_server_id, || {
+        create_path_if_not_exists(prefix)
+            .map_err(|err| format!("Failed to create directory '{prefix:?}': {err}"))?;
+        zed::download_file(
+            url,
+            &path_to_string(&jar_path)
+                .map_err(|err| format!("Invalid jar path {jar_path:?}: {err}"))?,
+            DownloadedFileType::Uncompressed,
+        )
+        .map_err(|err| format!("Failed to download {url}: {err}"))
+    })?;
+    Ok(jar_path)
+}
+
+/// The URL of a VS Code extension's `.vsix` on Open VSX.
+pub fn open_vsx_vsix_url(publisher: &str, name: &str, version: &str) -> String {
+    format!(
+        "https://open-vsx.org/api/{publisher}/{name}/{version}/file/{publisher}.{name}-{version}.vsix"
+    )
+}
+
+/// An unused hidden directory under `prefix` to unpack `version` into before
+/// [`promote_staged`] moves it into place. Hidden names are skipped by the
+/// pruning helpers, so a concurrent install's staging survives.
+pub fn staging_path(prefix: &Path, version: &str) -> zed::Result<PathBuf> {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|err| format!("System clock is before the Unix epoch: {err}"))?
+        .as_nanos();
+    let version_hash = proxy_common::contract::sha1_hex(version);
+    (0..16)
+        .map(|attempt| prefix.join(format!(".{version_hash}.{nonce}.{attempt}.tmp")))
+        .find(|path| !path.exists())
+        .ok_or_else(|| format!("Failed to allocate a staging directory for {version}"))
+}
+
+/// Validate a staged install and rename it to `install_path`. A concurrently
+/// completed install wins: the redundant staged copy is removed instead.
+pub fn promote_staged(
+    staging_path: &Path,
+    install_path: &Path,
+    is_complete: impl Fn(&Path) -> bool,
+    label: &str,
+) -> zed::Result<()> {
+    if !is_complete(staging_path) {
+        return Err(format!(
+            "Downloaded {label} installation is incomplete at {staging_path:?}"
+        ));
+    }
+    let remove_staged = || {
+        fs::remove_dir_all(staging_path)
+            .map_err(|err| format!("Failed to remove redundant {label} staging directory: {err}"))
+    };
+    if is_complete(install_path) {
+        return remove_staged();
+    }
+    if install_path.exists() {
+        fs::remove_dir_all(install_path)
+            .map_err(|err| format!("Failed to remove incomplete {label} installation: {err}"))?;
+    }
+    match fs::rename(staging_path, install_path) {
+        Ok(()) => Ok(()),
+        Err(_) if is_complete(install_path) => remove_staged(),
+        Err(err) => Err(format!(
+            "Failed to promote {label} staging directory {staging_path:?}: {err}"
+        )),
+    }
+}
+
+/// Whether a directory entry is hidden (update records, staging directories),
+/// which the pruning helpers keep.
+fn is_hidden(entry: &fs::DirEntry) -> bool {
+    entry
+        .file_name()
+        .to_str()
+        .is_some_and(|name| name.starts_with('.'))
 }
 
 /// Remove all files or directories that aren't equal to [`filename`].
 ///
 /// This function scans the directory given by [`prefix`] and removes any
-/// file or directory whose name does not exactly match [`filename`].
+/// file or directory whose name does not exactly match [`filename`], except
+/// hidden ones (update records, staging directories).
 ///
 /// # Arguments
 ///
@@ -539,7 +626,7 @@ pub fn remove_all_files_except<P: AsRef<Path>>(prefix: P, filename: &str) -> zed
     };
 
     for entry in entries {
-        if entry.file_name().to_str() != Some(filename) {
+        if entry.file_name().to_str() != Some(filename) && !is_hidden(&entry) {
             match entry.file_type() {
                 Ok(t) => {
                     if t.is_dir()
@@ -560,7 +647,8 @@ pub fn remove_all_files_except<P: AsRef<Path>>(prefix: P, filename: &str) -> zed
     Ok(())
 }
 
-/// Remove all subdirectories except the named one, preserving root-level files.
+/// Remove all subdirectories except the named one and hidden ones, preserving
+/// root-level files.
 pub fn remove_all_directories_except<P: AsRef<Path>>(
     prefix: P,
     directory_name: &str,
@@ -569,6 +657,7 @@ pub fn remove_all_directories_except<P: AsRef<Path>>(
 
     for entry in entries.filter_map(Result::ok) {
         if entry.file_name().to_str() != Some(directory_name)
+            && !is_hidden(&entry)
             && entry.file_type().is_ok_and(|file_type| file_type.is_dir())
             && let Err(err) = fs::remove_dir_all(entry.path())
         {
@@ -667,18 +756,17 @@ impl Serialize for ArgsStringOrList {
     }
 }
 
+/// Helpers shared by the workspace's tests.
+#[cfg(test)]
+pub use proxy_common::test_util;
+
 #[cfg(test)]
 mod tests {
-    use std::sync::{
-        Arc, Barrier,
-        atomic::{AtomicU64, Ordering},
-    };
+    use std::sync::{Arc, Barrier};
 
     use serde_json::json;
 
     use super::*;
-
-    static NEXT_TEMP_PATH: AtomicU64 = AtomicU64::new(0);
 
     #[test]
     fn expands_only_a_leading_unix_home_component() {
@@ -711,13 +799,7 @@ mod tests {
     }
 
     fn temporary_update_check_path(test_name: &str) -> PathBuf {
-        let id = NEXT_TEMP_PATH.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir()
-            .join(format!(
-                "zed-java-update-check-{}-{id}-{test_name}",
-                std::process::id()
-            ))
-            .join(UPDATE_CHECK_MARKER)
+        test_util::unique_temp_dir(&format!("update-check-{test_name}")).join(UPDATE_CHECK_MARKER)
     }
 
     fn remove_temporary_update_check(path: &Path) {
@@ -1020,5 +1102,36 @@ mod tests {
             path_to_file_uri(r"C:\Users\My User\project"),
             "file:///C:/Users/My%20User/project"
         );
+    }
+
+    #[test]
+    fn pruning_keeps_hidden_entries() {
+        let prefix = test_util::unique_temp_dir("prune-hidden");
+        fs::create_dir_all(prefix.join("1.0")).unwrap();
+        fs::create_dir_all(prefix.join("2.0")).unwrap();
+        fs::create_dir_all(prefix.join(".staging.tmp")).unwrap();
+        fs::write(prefix.join(UPDATE_CHECK_MARKER), "x").unwrap();
+        fs::write(prefix.join("old.jar"), "x").unwrap();
+
+        remove_all_files_except(&prefix, "2.0").unwrap();
+
+        let mut left: Vec<_> = fs::read_dir(&prefix)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, [".staging.tmp", UPDATE_CHECK_MARKER, "2.0"]);
+        let _ = fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn newest_entry_filters_before_comparing() {
+        let prefix = test_util::unique_temp_dir("newest-entry");
+        fs::create_dir_all(&prefix).unwrap();
+        fs::write(prefix.join("a.jar"), "x").unwrap();
+        fs::write(prefix.join("b.txt"), "x").unwrap();
+        assert_eq!(newest_entry(&prefix, is_jar), Some(prefix.join("a.jar")));
+        assert_eq!(newest_entry(&prefix, Path::is_dir), None);
+        let _ = fs::remove_dir_all(prefix);
     }
 }

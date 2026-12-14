@@ -1,0 +1,252 @@
+mod dap_relay;
+mod library_sources;
+mod navigation_links;
+
+use java_proxy::{
+    http::Channel,
+    navigation_cache::{self, Foreign},
+    Backend, Routers,
+};
+use proxy_common::{
+    contains_subslice,
+    contract::{JavaServer, ProxyRequest, DECOMPILED_DIR, LIBRARY_SOURCES_DIR},
+    encode_lsp, parse_lsp_content, raw_has_id, AsyncLspReader, FrameWriter, PendingResponses,
+};
+use serde_json::Value;
+use std::{io, path::Path, sync::Arc};
+use tokio::{
+    io::AsyncRead,
+    task::{spawn_blocking, JoinSet},
+};
+
+const LIBRARY_WORKERS: usize = 2;
+fn main() {
+    java_proxy::run::<Intellij>();
+}
+
+struct Intellij;
+impl Backend for Intellij {
+    const SERVER: JavaServer = JavaServer::Intellij;
+    fn start(
+        writer: FrameWriter,
+        reader: tokio::process::ChildStdout,
+        output: FrameWriter,
+        pending: Arc<PendingResponses>,
+        _: String,
+    ) -> Routers {
+        library_sources::init_cache_root();
+        Routers {
+            input: Box::pin(run_input(tokio::io::stdin(), writer, output.clone())),
+            output: tokio::spawn(run_output(reader, output, pending)),
+            shutdown: Box::pin(std::future::ready(())),
+        }
+    }
+    async fn request(channel: Channel, request: ProxyRequest) -> Value {
+        if request.method != "workspace/executeCommand"
+            || request.params["command"] != "start_debug_server"
+        {
+            return channel.request(request).await;
+        }
+        let params = request.params.clone();
+        let mut response = channel.request(request).await;
+        if let Some(adapter_port) = result_port(&response) {
+            let reopen = move || {
+                let channel = channel.clone();
+                let request = ProxyRequest {
+                    method: "workspace/executeCommand".into(),
+                    params: params.clone(),
+                };
+                async move {
+                    let reply = channel.request(request).await;
+                    result_port(&reply).ok_or_else(|| {
+                        io::Error::other(format!("start_debug_server: {}", reply["error"]))
+                    })
+                }
+            };
+            match dap_relay::start(adapter_port, reopen).await {
+                Ok(port) => response["result"] = port.into(),
+                Err(error) => java_proxy::lsp_warn!(
+                    "Cannot start the debug relay, connecting directly: {error}"
+                ),
+            }
+        }
+        response
+    }
+}
+
+fn result_port(response: &Value) -> Option<u16> {
+    response["result"]
+        .as_u64()
+        .and_then(|port| u16::try_from(port).ok())
+        .filter(|&port| port != 0)
+}
+
+async fn run_input(reader: impl AsyncRead + Unpin, writer: FrameWriter, output: FrameWriter) {
+    let mut reader = AsyncLspReader::new(reader);
+    while let Ok(Some(raw)) = reader.read_message().await {
+        let route = if contains_subslice(&raw, LIBRARY_SOURCES_DIR.as_bytes()) {
+            spawn_blocking(move || route_intellij_input(raw))
+                .await
+                .expect("library URI restoration panicked")
+        } else {
+            route_intellij_input(raw)
+        };
+        let sent = match route {
+            IntellijInput::Forward(raw) => writer.write(raw).await,
+            IntellijInput::Respond(response) => output.send_value(&response).await,
+            IntellijInput::Drop => continue,
+        };
+        if sent.is_err() {
+            break;
+        }
+    }
+}
+
+async fn run_output(
+    reader: impl AsyncRead + Unpin,
+    output: FrameWriter,
+    pending: Arc<PendingResponses>,
+) {
+    let mut reader = AsyncLspReader::new(reader);
+    let mut jobs = JoinSet::new();
+    while let Ok(Some(raw)) = reader.read_message().await {
+        let has_jar = contains_subslice(&raw, b"\"jar:");
+        let has_link = navigation_links::may_contain_links(&raw);
+        if raw_has_id(&raw) || has_jar || has_link {
+            if let Some(message) = parse_lsp_content(&raw) {
+                if pending.route(&message) {
+                    continue;
+                }
+                if let Some(root) = library_sources::cache_root().filter(|_| has_jar || has_link) {
+                    // Responses are correlated by ID; server requests and notifications stay ordered.
+                    let is_response =
+                        message.get("id").is_some() && message.get("method").is_none();
+                    while jobs.try_join_next().is_some() {}
+                    if jobs.len() == LIBRARY_WORKERS {
+                        jobs.join_next().await;
+                    }
+                    let work =
+                        rewrite_output(raw, message, has_jar, has_link, root, output.clone());
+                    if is_response {
+                        jobs.spawn(work);
+                    } else if work.await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+            }
+        }
+        if output.send_raw(raw).await.is_err() {
+            break;
+        }
+    }
+    jobs.join_all().await;
+}
+
+async fn rewrite_output(
+    raw: Vec<u8>,
+    mut message: Value,
+    has_jar: bool,
+    has_link: bool,
+    root: &'static Path,
+    output: FrameWriter,
+) -> io::Result<()> {
+    let frame = spawn_blocking(move || {
+        let sources = has_jar && library_sources::materialize_in(&mut message, root);
+        let links = has_link && navigation_links::rewrite_in(&mut message, root);
+        if sources || links {
+            encode_lsp(&message).into_bytes()
+        } else {
+            raw
+        }
+    })
+    .await?;
+    output.send_raw(frame).await
+}
+
+#[derive(Debug, PartialEq)]
+enum IntellijInput {
+    Forward(Vec<u8>),
+    /// Answer the editor directly; the server never sees the request.
+    Respond(Value),
+    Drop,
+}
+
+/// Editor → server: map extracted library files back to their `jar:` URIs
+/// (edits included, so the server's view of the document matches the
+/// editor's), and keep JDTLS's decompiled classes, which this server never
+/// opened, away from it. Everything else passes through untouched.
+fn route_intellij_input(raw: Vec<u8>) -> IntellijInput {
+    let has_library_file = contains_subslice(&raw, LIBRARY_SOURCES_DIR.as_bytes());
+    let has_decompiled_file = contains_subslice(&raw, DECOMPILED_DIR.as_bytes());
+    if !has_library_file && !has_decompiled_file {
+        return IntellijInput::Forward(raw);
+    }
+    let Some(mut message) = parse_lsp_content(&raw) else {
+        return IntellijInput::Forward(raw);
+    };
+    // JDTLS's decompiled classes may be attached to this server too.
+    if has_decompiled_file {
+        match navigation_cache::route_foreign(&message, DECOMPILED_DIR) {
+            Some(Foreign::Drop) => return IntellijInput::Drop,
+            Some(Foreign::Respond(response)) => return IntellijInput::Respond(response),
+            None => {}
+        }
+    }
+    // Workspace roots are never library files; leave them alone.
+    if matches!(
+        message.get("method").and_then(Value::as_str),
+        Some("initialize" | "workspace/didChangeWorkspaceFolders")
+    ) {
+        return IntellijInput::Forward(raw);
+    }
+    let restored = has_library_file
+        && library_sources::cache_root()
+            .is_some_and(|root| library_sources::restore_in(&mut message, root));
+    if restored {
+        IntellijInput::Forward(encode_lsp(&message).into_bytes())
+    } else {
+        IntellijInput::Forward(raw)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    fn frame(message: &Value) -> Vec<u8> {
+        encode_lsp(message).into_bytes()
+    }
+    #[test]
+    fn intellij_server_never_sees_jdtls_decompiled_sources() {
+        let uri = "file:///tmp/jdtls_decompiled/session_x/uri_y/String.java";
+        let did_open = json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": uri } }
+        });
+        assert_eq!(route_intellij_input(frame(&did_open)), IntellijInput::Drop);
+
+        let definition = json!({
+            "jsonrpc": "2.0",
+            "id": "d-1",
+            "method": "textDocument/definition",
+            "params": { "textDocument": { "uri": uri }, "position": { "line": 1, "character": 2 } }
+        });
+        assert_eq!(
+            route_intellij_input(frame(&definition)),
+            IntellijInput::Respond(json!({ "jsonrpc": "2.0", "id": "d-1", "result": null }))
+        );
+
+        let project_hover = json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "textDocument/hover",
+            "params": { "textDocument": { "uri": "file:///p/A.java" } }
+        });
+        assert_eq!(
+            route_intellij_input(frame(&project_hover)),
+            IntellijInput::Forward(frame(&project_hover))
+        );
+    }
+}

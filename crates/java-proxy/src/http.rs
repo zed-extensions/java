@@ -1,6 +1,8 @@
+use crate::Backend;
+use proxy_common::contract::ProxyRequest;
 use proxy_common::{FrameWriter, PendingResponses};
-use serde::Deserialize;
 use serde_json::Value;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{io, sync::Arc, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::{net::TcpListener, task::JoinSet};
@@ -11,48 +13,72 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const BUILD_TIMEOUT: Duration = Duration::from_secs(300);
 const RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
-#[derive(Deserialize)]
-struct HttpBody {
-    method: String,
-    params: Value,
+fn timeout_for(request: &ProxyRequest) -> Duration {
+    if request.method != "workspace/executeCommand" {
+        return DEFAULT_TIMEOUT;
+    }
+    match request.params["command"].as_str() {
+        Some("java.project.getAll" | "start_debug_server" | "intellij.jvm.discoverTestsInFile") => {
+            STARTUP_TIMEOUT
+        }
+        Some(
+            "vscode.java.buildWorkspace"
+            | "java.reloadBundles"
+            | "vscode.java.test.findTestTypesAndMethods"
+            | "vscode.java.test.junit.argument"
+            | "intellij.build"
+            | "intellij.jvm.resolveTestLaunch",
+        ) => BUILD_TIMEOUT,
+        _ => DEFAULT_TIMEOUT,
+    }
 }
 
-impl HttpBody {
-    fn timeout(&self) -> Duration {
-        if self.method == "workspace/executeCommand"
-            && self.params["command"] == "java.project.getAll"
-        {
-            return STARTUP_TIMEOUT;
+#[derive(Clone)]
+pub struct Channel {
+    writer: FrameWriter,
+    pending: Arc<PendingResponses>,
+    prefix: Arc<str>,
+    next_id: Arc<AtomicU64>,
+}
+
+impl Channel {
+    pub(crate) fn new(writer: FrameWriter, pending: Arc<PendingResponses>, prefix: String) -> Self {
+        Self {
+            writer,
+            pending,
+            prefix: prefix.into(),
+            next_id: Arc::new(AtomicU64::new(1)),
         }
-        if self.method == "workspace/executeCommand"
-            && self
-                .params
-                .get("command")
-                .and_then(Value::as_str)
-                .is_some_and(|command| {
-                    matches!(
-                        command,
-                        "vscode.java.buildWorkspace"
-                            | "java.reloadBundles"
-                            | "vscode.java.test.findTestTypesAndMethods"
-                            | "vscode.java.test.junit.argument"
-                    )
-                })
+    }
+    pub async fn request(&self, request: ProxyRequest) -> Value {
+        let timeout = timeout_for(&request);
+        let sequence = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = Value::String(format!("{}http-{sequence}", self.prefix));
+        match self
+            .pending
+            .request(
+                &self.writer,
+                id.clone(),
+                &request.method,
+                request.params,
+                timeout,
+            )
+            .await
         {
-            BUILD_TIMEOUT
-        } else {
-            DEFAULT_TIMEOUT
+            Ok(response) => response,
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => serde_json::json!({
+                "jsonrpc": "2.0", "id": id, "error": { "code": -32803,
+                "message": format!("Request to language server timed out after {}ms.", timeout.as_millis()) }
+            }),
+            Err(_) => serde_json::json!({
+                "jsonrpc": "2.0", "id": id, "error": { "code": -32603,
+                "message": "Failed to write request to language server." }
+            }),
         }
     }
 }
 
-pub async fn serve(
-    listener: TcpListener,
-    writer: FrameWriter,
-    pending: Arc<PendingResponses>,
-    prefix: String,
-) {
-    let mut next_id = 1u64;
+pub(crate) async fn serve<B: Backend>(listener: TcpListener, channel: Channel) {
     let mut handlers = JoinSet::new();
     loop {
         tokio::select! {
@@ -65,72 +91,28 @@ pub async fn serve(
                         continue;
                     }
                 };
-                let writer = writer.clone();
-                let pending = pending.clone();
-                let id = format!("{prefix}http-{next_id}");
-                next_id += 1;
-                handlers.spawn(handle_http(stream, writer, pending, id));
+                handlers.spawn(handle_http(stream, channel.clone(), B::request));
             }
             _ = handlers.join_next(), if !handlers.is_empty() => {}
         }
     }
 }
 
-async fn handle_http(
+async fn handle_http<F: std::future::Future<Output = Value>>(
     mut stream: impl AsyncRead + AsyncWrite + Unpin,
-    writer: FrameWriter,
-    pending: Arc<PendingResponses>,
-    id: String,
+    channel: Channel,
+    dispatch: impl FnOnce(Channel, ProxyRequest) -> F,
 ) {
     // A partial loopback request should eventually release its handler slot.
     let Ok(Some(req)) = tokio::time::timeout(STARTUP_TIMEOUT, read_request(&mut stream)).await
     else {
         return;
     };
-    if req.method == "zed/javaTestRunner/start" {
-        let adapter_port = req.params["adapterPort"]
-            .as_u64()
-            .and_then(|port| u16::try_from(port).ok())
-            .filter(|port| *port > 0);
-        let result = match adapter_port {
-            Some(port) => crate::test_runner::start(port).await,
-            None => Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Invalid DAP port",
-            )),
-        };
-        let response = match result {
-            Ok((dap_port, result_port)) => serde_json::json!({
-                "result": { "dapPort": dap_port, "resultPort": result_port }
-            }),
-            Err(error) => serde_json::json!({
-                "error": { "code": -32603, "message": error.to_string() }
-            }),
-        };
-        write_response(&mut stream, &response).await;
-        return;
-    }
-
-    let timeout = req.timeout();
-    let id = Value::String(id);
-    let response = match pending
-        .request(&writer, id.clone(), &req.method, req.params, timeout)
-        .await
-    {
-        Ok(response) => response,
-        Err(error) if error.kind() == io::ErrorKind::TimedOut => serde_json::json!({
-            "jsonrpc": "2.0", "id": id, "error": { "code": -32803,
-            "message": format!("Request to language server timed out after {}ms.", timeout.as_millis()) }
-        }),
-        Err(_) => serde_json::json!({
-            "jsonrpc": "2.0", "id": id, "error": { "code": -32603,
-            "message": "Failed to write request to language server." }
-        }),
-    };
+    let response = dispatch(channel, req).await;
     write_response(&mut stream, &response).await;
 }
 
-async fn read_request(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> Option<HttpBody> {
+async fn read_request(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> Option<ProxyRequest> {
     let mut reader = BufReader::new(&mut *stream);
     let mut request_line = String::new();
     if reader.read_line(&mut request_line).await.is_err() {
@@ -213,9 +195,8 @@ mod tests {
             let (writer, _) = FrameWriter::start(writer);
             let handler = tokio::spawn(handle_http(
                 server,
-                writer,
-                pending.clone(),
-                "test-http-1".into(),
+                Channel::new(writer, pending.clone(), "test-".into()),
+                |channel, request| async move { channel.request(request).await },
             ));
             let body = json!({ "method": method, "params": params }).to_string();
             let request = format!(
@@ -307,11 +288,11 @@ mod tests {
 
     #[test]
     fn build_command_in_another_method_keeps_the_default_timeout() {
-        let request = HttpBody {
+        let request = ProxyRequest {
             method: "textDocument/hover".into(),
             params: json!({ "command": "vscode.java.buildWorkspace" }),
         };
 
-        assert_eq!(request.timeout(), DEFAULT_TIMEOUT);
+        assert_eq!(timeout_for(&request), DEFAULT_TIMEOUT);
     }
 }

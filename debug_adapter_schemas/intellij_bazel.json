@@ -1,0 +1,122 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "oneOf": [
+    {
+      "title": "Launch",
+      "properties": {
+        "request": {
+          "type": "string",
+          "enum": [
+            "launch"
+          ],
+          "description": "Launch a program through Bazel."
+        },
+        "mainClass": {
+          "type": "string",
+          "description": "Fully-qualified name of the main class to run."
+        },
+        "file": {
+          "type": "string",
+          "description": "Path to the source file declaring the main class. Used to launch directly from a file, and to disambiguate when the main class name is declared in more than one file. Use $ZED_FILE for the focused file."
+        },
+        "target": {
+          "type": "string",
+          "description": "Bazel target to run, as a label (\"//src/app:main\"). If empty, the target the module was imported from is used. A binary target that runs the main class itself runs directly. Any other target (a library, a test, a binary with another main) runs through a binary the server generates, which needs Bazel 8 or newer with Bzlmod."
+        },
+        "bazelArgs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Options for the Bazel invocation itself, placed before the label (\"--config=debug\", \"--nofetch\"). Arguments for the program go in \"args\", and for its JVM in \"vmArgs\"."
+        },
+        "args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Program arguments passed to the main class."
+        },
+        "vmArgs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "JVM arguments for the program Bazel runs. Not options for Bazel itself; use \"bazelArgs\" for those."
+        },
+        "cwd": {
+          "type": "string",
+          "description": "Working directory for the launched program. If empty, the program runs in its runfiles tree, Bazel\u2019s own default. Not applied on Windows."
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Extra environment variables for the launched program. Applied to the process Bazel runs, not to the Bazel invocation. Not applied on Windows."
+        },
+        "console": {
+          "type": "string",
+          "enum": [
+            "internalConsole",
+            "integratedTerminal",
+            "externalTerminal"
+          ],
+          "default": "integratedTerminal",
+          "description": "Where to run the program."
+        },
+        "stepFilters": {
+          "type": "object",
+          "description": "Which code a step does not enter. Without it the IDE defaults apply: JDK classes, synthetic methods and class loaders are skipped.",
+          "properties": {
+            "skipClasses": {
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "enum": [
+                      "$JDK",
+                      "java.lang.ClassLoader",
+                      ""
+                    ],
+                    "enumDescriptions": [
+                      "The IDE default filter list: the JDK and common frameworks.",
+                      "The class loader classes.",
+                      "A class name pattern, such as com.acme.*."
+                    ]
+                  },
+                  {
+                    "type": "string"
+                  }
+                ]
+              },
+              "description": "Classes a step does not enter. An empty list turns the class filters off, so a step enters the JDK. The $Libraries entry of vscode-java-debug has no equivalent and is ignored."
+            },
+            "skipSynthetics": {
+              "type": "boolean",
+              "description": "Skip synthetic methods. The default is true."
+            },
+            "skipConstructors": {
+              "type": "boolean",
+              "description": "Skip constructors. The default is false."
+            },
+            "skipGetters": {
+              "type": "boolean",
+              "description": "Skip simple getters. The default is false."
+            },
+            "skipClassLoaders": {
+              "type": "boolean",
+              "description": "Skip class loaders. The default is true."
+            }
+          }
+        }
+      },
+      "required": [
+        "request",
+        "mainClass"
+      ]
+    }
+  ]
+}

@@ -10,7 +10,7 @@ use tokio::{
 const DEADLINE: Duration = Duration::from_secs(5);
 
 fn proxy(workdir: &Path, script: &str) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_java-lsp-proxy"))
+    Command::new(env!("CARGO_BIN_EXE_jdtls-proxy"))
         .current_dir(workdir)
         .env("TMPDIR", workdir)
         .arg(workdir)
@@ -23,11 +23,18 @@ fn proxy(workdir: &Path, script: &str) -> Child {
 }
 
 fn assert_session_clean(workdir: &Path) {
-    for dir in ["proxy", "jdtls_decompiled"] {
-        assert!(
-            fs::read_dir(workdir.join(dir)).unwrap().next().is_none(),
-            "{dir}"
-        );
+    assert!(fs::read_dir(workdir.join("proxy"))
+        .unwrap()
+        .next()
+        .is_none());
+    for entry in fs::read_dir(workdir).unwrap().flatten() {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("jdtls_decompiled")
+        {
+            assert!(fs::read_dir(entry.path()).unwrap().next().is_none());
+        }
     }
 }
 

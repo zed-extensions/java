@@ -4,12 +4,17 @@ use std::{
 };
 
 use zed_extension_api::{
-    self as zed, DownloadedFileType, LanguageServerId, LanguageServerInstallationStatus, Worktree,
+    self as zed, DownloadedFileType, LanguageServerId, Worktree,
     serde_json::{Value, json},
-    set_language_server_installation_status,
 };
 
-use crate::downloadable::Downloadable;
+use proxy_common::contract::JavaServer;
+
+use crate::{
+    downloadable::Downloadable,
+    lsp::execute_command,
+    util::{open_vsx_vsix_url, promote_staged, staging_path, with_download_status},
+};
 
 const VERSION: &str = "0.47.0";
 
@@ -18,10 +23,11 @@ pub fn prepare(
     worktree: &Worktree,
     host: Option<&Path>,
 ) -> zed::Result<String> {
-    crate::lsp::request::<Value>(
+    execute_command::<Value>(
+        JavaServer::Jdtls,
         &worktree.root_path(),
-        "workspace/executeCommand",
-        json!({"command": "java.project.getAll", "arguments": []}),
+        "java.project.getAll",
+        Some(json!([])),
     )
     .map_err(|error| {
         format!("JDTLS is not responding for this workspace. Check its launcher and language server log, then restart JDTLS: {error}")
@@ -37,10 +43,11 @@ pub fn prepare(
                 .is_some_and(|name| plugins.join(name).is_file())
         });
     }
-    let loaded = crate::lsp::request::<bool>(
+    let loaded = execute_command::<bool>(
+        JavaServer::Jdtls,
         &worktree.root_path(),
-        "workspace/executeCommand",
-        json!({"command": "java.reloadBundles", "arguments": [bundles]}),
+        "java.reloadBundles",
+        Some(json!([bundles])),
     )
     .map_err(|error| format!("Failed to load Java Test Runner in JDTLS: {error}"))?;
     if !loaded {
@@ -53,6 +60,7 @@ struct TestRunner;
 
 impl Downloadable for TestRunner {
     const INSTALL_PATH: &'static str = "java-test";
+    const PINNED_VERSION: Option<&'static str> = Some(VERSION);
 
     fn get_or_download(
         &mut self,
@@ -74,58 +82,31 @@ impl Downloadable for TestRunner {
         load_installation(&directory).ok().map(|_| directory)
     }
 
-    fn loaded(&self) -> bool {
-        self.find_local().is_some()
-    }
-
-    fn fetch_latest_version(&self, _worktree: &Worktree) -> zed::Result<String> {
-        Ok(VERSION.to_owned())
-    }
-
-    fn version_for_download(
-        &self,
-        _language_server_id: &LanguageServerId,
-        _configuration: &Option<Value>,
-        worktree: &Worktree,
-    ) -> zed::Result<(String, bool)> {
-        self.fetch_latest_version(worktree)
-            .map(|version| (version, false))
-    }
-
     fn download(
         &mut self,
         version: &str,
         language_server_id: &LanguageServerId,
         _worktree: &Worktree,
     ) -> zed::Result<PathBuf> {
-        let directory = std::env::current_dir()
+        let prefix = std::env::current_dir()
             .map_err(|error| error.to_string())?
-            .join(Self::INSTALL_PATH)
-            .join(version);
-        let staging = directory.with_extension("installing");
-        if staging.exists() {
-            fs::remove_dir_all(&staging).map_err(|error| error.to_string())?;
-        }
-        set_language_server_installation_status(
-            language_server_id,
-            &LanguageServerInstallationStatus::Downloading,
-        );
-        let url = format!(
-            "https://open-vsx.org/api/vscjava/vscode-java-test/{version}/file/vscjava.vscode-java-test-{version}.vsix"
-        );
-        let downloaded =
-            zed::download_file(&url, &staging.to_string_lossy(), DownloadedFileType::Zip);
-        set_language_server_installation_status(
-            language_server_id,
-            &LanguageServerInstallationStatus::None,
-        );
-        downloaded
-            .map_err(|error| format!("Failed to install Java Test Runner {version}: {error}"))?;
-        load_installation(&staging)?;
-        if directory.exists() {
-            fs::remove_dir_all(&directory).map_err(|error| error.to_string())?;
-        }
-        fs::rename(staging, &directory).map_err(|error| error.to_string())?;
+            .join(Self::INSTALL_PATH);
+        let directory = prefix.join(version);
+        let staging = staging_path(&prefix, version)?;
+        let url = open_vsx_vsix_url("vscjava", "vscode-java-test", version);
+        let installed = with_download_status(language_server_id, || {
+            zed::download_file(&url, &staging.to_string_lossy(), DownloadedFileType::Zip).map_err(
+                |error| format!("Failed to install Java Test Runner {version}: {error}"),
+            )?;
+            promote_staged(
+                &staging,
+                &directory,
+                |path| load_installation(path).is_ok(),
+                "Java Test Runner",
+            )
+        });
+        let _ = fs::remove_dir_all(&staging);
+        installed?;
         Ok(directory)
     }
 }
@@ -175,8 +156,7 @@ mod tests {
 
     #[test]
     fn installation_rejects_bundle_paths_outside_the_extension() {
-        let directory =
-            std::env::temp_dir().join(format!("java-test-manifest-{}", std::process::id()));
+        let directory = crate::util::test_util::unique_temp_dir("java-test-manifest");
         fs::create_dir_all(directory.join("extension")).unwrap();
         fs::write(
             directory.join("extension/package.json"),

@@ -58,7 +58,7 @@ Here is a common `settings.json` including the above mentioned configurations:
       "jdtls_launcher": "/path/to/your/jdt-language-server/bin/jdtls",
       "lombok_jar": "/path/to/your/lombok.jar",
       "java_debug_jar": "/path/to/your/com.microsoft.java.debug.plugin.jar",
-      "lsp_proxy_path": "/path/to/your/java-lsp-proxy"
+      "lsp_proxy_path": "/path/to/your/jdtls-proxy"
     }
   }
 }
@@ -76,6 +76,108 @@ The bundled **Clear default JDTLS cache** task only removes caches from the
 extension's default OS cache location. When `data_directory` is configured,
 delete the `jdtls-*` directories beneath that parent manually, then restart the
 language server.
+
+## IntelliJ Language Server (opt-in)
+
+As an alternative to JDTLS, the extension can run JetBrains' [IntelliJ language server](https://www.jetbrains.com/help/intellij-vscode/About-instance.html) (`intellij-server`, the engine behind the "Java and Kotlin by IntelliJ IDEA" VS Code extension).
+
+> [!IMPORTANT]
+> `intellij-server` is **proprietary** software governed by the JetBrains User Agreement, and requires an **IntelliJ IDEA Ultimate or All Products Pack subscription** (a 30-day trial is shared with IntelliJ IDEA). The extension downloads it directly from JetBrains (about 390 MB, about 1.6 GB unpacked); it is not redistributed. Zed is not an officially supported client.
+
+The server is opt-in: it only starts when you list it in `language_servers`, and only after you accept the agreement. Read the agreement (`EULA.txt` in the server directory, or the bundled `LICENSE.txt` on [Open VSX](https://open-vsx.org/extension/JetBrains/intellij-server)), then accept it and switch Java to IntelliJ:
+
+```jsonc
+"languages": {
+  "Java": {
+    // Use IntelliJ instead of JDTLS. Keep "..." so other servers still run.
+    "language_servers": ["intellij", "!jdtls", "..."]
+  }
+},
+"lsp": {
+  "intellij": {
+    "settings": {
+      // Required. `true` accepts the JetBrains User Agreement shipped with the
+      // server build in use, including builds installed by later updates.
+      "accept_eula": true,
+
+      // Optional. Defaults shown in comments.
+      "data_sharing": "none",       // "none" | "anonymous" | "full"
+      "region": "europe",           // africa | americas | apac | china | europe | middle_east | oceania
+      "jvm_args": ["-Xmx4g"],       // appended to IJ_JAVA_OPTIONS
+      "license_file": "/path/to/license.key",        // INTELLIJ_SERVER_LICENSE_FILE
+      "license_server": "https://license.example",   // JETBRAINS_LICENSE_SERVER (floating licenses)
+      // Absolute parent directory for per-project server system directories
+      // (<system_path>/intellij-<worktree-hash>; logs are in its system/log).
+      // Indexes are kept separately under ~/Library/Caches/JetBrains/IntelliJServer (macOS).
+      "system_path": "/path/to/intellij-system",     // default: <OS cache dir>
+      "check_updates": "always",                     // same semantics as for JDTLS
+      "intellij_server_path": "/path/to/intellij-server-root", // skip the managed download
+      "eula_hash": "…",                              // only needed with intellij_server_path, see below
+
+      // Server settings use the VS Code extension's keys, either dotted or
+      // nested (both forms are equivalent). Unset keys use VS Code's defaults.
+      // Applied at server start (restart the server after changing them):
+      "intellij.buildTool": "gradle",                 // when both Maven and Gradle files exist
+      "intellij.jdkForSymbolResolution": "/path/to/jdk",
+      "intellij.projects": [],                        // externally configured projects
+      "intellij.completion": { "caseSensitivity": "firstLetter" },
+      // Read live:
+      "jetbrains.java.hints.types.local variable": false
+    }
+  }
+}
+```
+
+**Licensing.** The VS Code extension activates licenses through its own UI, which Zed cannot show. Instead, provide a license key file through `license_file`, a floating license server through `license_server`, or activate it once from a terminal with the server's `license` command. The launcher is at `<server root>/bin/intellij-server`. The managed download lives in the extension work directory, for example `~/Library/Application Support/Zed/extensions/work/java/intellij/<version>/server` on macOS.
+
+**`intellij_server_path`** must point at the server root, the directory containing `bin/intellij-server` and `EULA.txt`. Zed extensions cannot read files outside their work directory, so with a custom path also set `eula_hash` to the first 16 hex digits of the SHA-256 of that `EULA.txt` (for example `shasum -a 256 EULA.txt | cut -c1-16`). `accept_eula: true` is still required.
+
+**Library sources.** Go-to-definition into the JDK or a dependency opens its source: the extension's proxy extracts the file from the source archive (`src.zip`, `*-sources.jar`) into a read-only, per-user cache in the system temp directory (`intellij_library_sources-<uid>/`, or `intellij_library_sources/` on Windows), which the OS cleans up. Links in hover documentation open the target in Zed; JDK Javadoc pages not shipped in `src.zip` open in the online JDK documentation. Libraries without sources are not decompiled yet.
+
+**Debugging.** The IntelliJ server has its own debugger, exposed as three debug adapters named after its debug types (they need the `intellij` server running for the worktree): `intellij_jvm` (plain JVM launch, and attach), `intellij_gradle` (launch through Gradle) and `intellij_bazel` (launch through Bazel). In `.zed/debug.json`:
+
+```jsonc
+[
+  {
+    "label": "Debug App (IntelliJ)",
+    "adapter": "intellij_jvm",
+    "request": "launch",
+    "mainClass": "example.App",     // required
+    "args": ["--verbose"],
+    "vmArgs": ["-Xmx1g"],
+    "cwd": "$ZED_WORKTREE_ROOT"    // relative paths resolve against the worktree
+  },
+  {
+    "label": "Debug App via Gradle (IntelliJ)",
+    "adapter": "intellij_gradle",
+    "request": "launch",
+    "mainClass": "example.App",
+    "gradleArgs": ["--offline"]
+  },
+  {
+    "label": "Attach (IntelliJ)",
+    "adapter": "intellij_jvm",
+    "request": "attach",
+    "hostName": "localhost",
+    "port": 5005                   // JDWP port, required
+  }
+]
+```
+
+To make the main-method and test gutter **debug** buttons use the IntelliJ debugger, select it for Java:
+
+```jsonc
+"languages": {
+  "Java": {
+    "language_servers": ["intellij", "!jdtls", "..."],
+    "debuggers": ["intellij_jvm"]
+  }
+}
+```
+
+Test buttons are resolved through the server when the session starts: it finds the test at that line, compiles test sources, and launches IntelliJ's test runner (JUnit/TestNG) with the project's test class path. Test output appears in the debug console.
+
+**Current limitations.** Run (non-debug) gutter actions and tasks are build-tool based and work with either server.
 
 ## Gradle Build Files
 
@@ -758,9 +860,10 @@ If changes are not picked up, clean JDTLS' cache (from a java file run the task 
 
 ## Architecture Note
 
-The extension uses two native binaries, both automatically downloaded from the [extension repository releases](https://github.com/zed-extensions/java/releases) and requiring no user configuration. Their managed versions are always bound to the extension version, so they do not use the 24-hour version cache and are not affected by `check_updates`. Explicit path settings and root-level development binaries installed with the `*-install` recipes still override the managed binaries:
+The extension uses three native binaries, each automatically downloaded from the [extension repository releases](https://github.com/zed-extensions/java/releases) and requiring no user configuration. Their managed versions are always bound to the extension version, so they do not use the 24-hour version cache and are not affected by `check_updates`. Explicit path settings and root-level development binaries installed with the `*-install` recipes still override the managed binaries:
 
-- **`java-lsp-proxy`** wraps the JDTLS process, enabling the extension to communicate with JDTLS for features like debug class resolution and classpath queries.
+- **`jdtls-proxy`** wraps the JDTLS process, enabling the extension to communicate with JDTLS for features like debug class resolution and classpath queries.
+- **`intellij-proxy`** wraps the IntelliJ server, opens library sources from JARs and translates debugger source paths for Zed.
 - **`gradle-lsp-bridge`** bridges Zed to the Gradle Language Server and drives vscode-gradle 3.18's bundled `gradle-server` over JSON-RPC using a named pipe on Windows or a Unix-domain socket on Unix. Protobuf-encoded build-model messages are carried as base64 payloads inside JSON-RPC (see [Gradle Build Files](#gradle-build-files)). It is kept as a separate binary from the deliberately lean JDTLS proxy.
 
 ## Developing Locally
@@ -800,9 +903,9 @@ The project includes a `justfile` with common development tasks:
 
 | Recipe | Description |
 |--------|-------------|
-| `just proxy-build` | Build the proxy binary in debug mode |
-| `just proxy-release` | Build the proxy binary in release mode |
-| `just proxy-install` | Build release proxy and copy it to the extension workdir |
+| `just proxy-build` | Build the JDTLS and IntelliJ proxies in debug mode |
+| `just proxy-release` | Build both Java proxies in release mode |
+| `just proxy-install` | Build both Java proxies and copy them to the extension workdir |
 | `just bridge-build` | Build the gradle-lsp-bridge binary in debug mode |
 | `just bridge-release` | Build the gradle-lsp-bridge binary in release mode |
 | `just bridge-install` | Build release gradle-lsp-bridge and copy it to the extension workdir |
@@ -814,14 +917,14 @@ The project includes a `justfile` with common development tasks:
 
 ### Testing Local Binary Changes
 
-The native binaries (`java-lsp-proxy` in `proxy/`, `gradle-lsp-bridge` in `gradle-bridge/`) are **not** rebuilt when you use "Rebuild Dev Extension" — and by default the extension downloads release binaries from GitHub. There are two ways to run a local build instead.
+The native binaries (`jdtls-proxy`, `intellij-proxy`, and `gradle-lsp-bridge`) are **not** rebuilt when you use "Rebuild Dev Extension" — and by default the extension downloads release binaries from GitHub. There are two ways to run a local build instead.
 
 #### Option A: Install into the extension workdir (recommended)
 
 The `*-install` recipes build the release binary and copy it into the extension's working directory, where the extension picks it up in place of the downloaded release:
 
 ```sh
-just proxy-install     # java-lsp-proxy
+just proxy-install     # jdtls-proxy and intellij-proxy
 just bridge-install    # gradle-lsp-bridge
 ```
 
@@ -831,7 +934,7 @@ Each copies to the `bin/` directory of the Zed extension workdir:
 - **Linux**: `~/.local/share/zed/extensions/work/java/bin/`
 - **Windows**: `%LOCALAPPDATA%/Zed/extensions/work/java/bin/`
 
-After installing, restart the language server in Zed (`jdtls` or `gradle-language-server`) for the change to take effect.
+After installing, restart the language server in Zed (`jdtls`, `intellij`, or `gradle-language-server`) for the change to take effect.
 
 #### Option B: Point a path setting at your `target/` build
 
@@ -847,8 +950,11 @@ just proxy-release     # or: just bridge-release
     "settings": {
       // Absolute path to your locally built proxy. Replace <target> with your
       // host triple, e.g. aarch64-apple-darwin (run `rustc -vV | grep host`).
-      "lsp_proxy_path": "/path/to/java/target/<target>/release/java-lsp-proxy"
+      "lsp_proxy_path": "/path/to/java/target/<target>/release/jdtls-proxy"
     }
+  },
+  "intellij": {
+    "settings": { "lsp_proxy_path": "/path/to/java/target/<target>/release/intellij-proxy" }
   },
   "gradle-language-server": {
     "settings": {
@@ -888,12 +994,13 @@ If you have Rust installed on the remote server, clone the repo there and build 
 # On the remote host
 git clone https://github.com/zed-extensions/java.git
 cd java
-cargo build --release -p java-lsp-proxy -p gradle-lsp-bridge
-# Binaries are at: <repo>/target/release/{java-lsp-proxy,gradle-lsp-bridge}
+cargo build --release -p jdtls-proxy -p intellij-proxy -p gradle-lsp-bridge
+# Binaries are at: <repo>/target/release/{jdtls-proxy,intellij-proxy,gradle-lsp-bridge}
 
 # Copy to the remote extensions workdir
 mkdir -p ~/.local/share/zed/remote_extensions/work/java/bin
-cp target/release/java-lsp-proxy \
+cp target/release/jdtls-proxy \
+   target/release/intellij-proxy \
    target/release/gradle-lsp-bridge \
    ~/.local/share/zed/remote_extensions/work/java/bin/
 ```
@@ -904,11 +1011,12 @@ If you prefer to build on your local machine, cross-compile for the remote targe
 
 ```sh
 # Build for the remote's target
-cargo build --release --target x86_64-unknown-linux-gnu -p java-lsp-proxy -p gradle-lsp-bridge
+cargo build --release --target x86_64-unknown-linux-gnu -p jdtls-proxy -p intellij-proxy -p gradle-lsp-bridge
 # You may need: rustup target add x86_64-unknown-linux-gnu (and a linker in .cargo/config.toml)
 
 # Copy the binaries to the remote server
-scp target/x86_64-unknown-linux-gnu/release/java-lsp-proxy \
+scp target/x86_64-unknown-linux-gnu/release/jdtls-proxy \
+    target/x86_64-unknown-linux-gnu/release/intellij-proxy \
     target/x86_64-unknown-linux-gnu/release/gradle-lsp-bridge \
     user@remote:~/java-bins/
 ```
@@ -918,7 +1026,10 @@ Then set the path settings to the remote paths and restart the language server:
 ```jsonc
 "lsp": {
   "jdtls": {
-    "settings": { "lsp_proxy_path": "/home/user/java-bins/java-lsp-proxy" }
+    "settings": { "lsp_proxy_path": "/home/user/java-bins/jdtls-proxy" }
+  },
+  "intellij": {
+    "settings": { "lsp_proxy_path": "/home/user/java-bins/intellij-proxy" }
   },
   "gradle-language-server": {
     "settings": { "gradle_bridge_path": "/home/user/java-bins/gradle-lsp-bridge" }

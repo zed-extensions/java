@@ -2,15 +2,18 @@ mod config;
 mod debug_locator;
 mod debugger;
 mod downloadable;
-mod gradle_bridge;
 mod gradle_ls;
 mod gradle_ls_server;
+mod intellij;
+mod intellij_config;
+mod intellij_debug;
+mod intellij_server;
 mod jdk;
 mod jdtls;
 mod jdtls_server;
 mod language_server;
 mod lsp;
-mod proxy;
+mod native_binary;
 mod test_debugger;
 mod test_support;
 mod util;
@@ -19,14 +22,15 @@ use std::str::FromStr;
 
 use zed_extension_api::{
     self as zed, CodeLabel, DebugAdapterBinary, DebugTaskDefinition, Extension, LanguageServerId,
-    StartDebuggingRequestArguments, StartDebuggingRequestArgumentsRequest, Worktree,
+    StartDebuggingRequestArguments, StartDebuggingRequestArgumentsRequest, TcpArgumentsTemplate,
+    Worktree,
     lsp::{Completion, Symbol},
     register_extension,
     serde_json::{Value, json},
 };
 
 use crate::{
-    downloadable::Downloadable, gradle_ls_server::GradleLsServer, jdtls_server::JdtlsServer,
+    gradle_ls_server::GradleLsServer, intellij_server::IntellijServer, jdtls_server::JdtlsServer,
     language_server::LanguageServer,
 };
 
@@ -35,6 +39,7 @@ const DEBUG_ADAPTER_NAME: &str = "Java";
 struct Java {
     jdtls_server: JdtlsServer,
     gradle_ls_server: GradleLsServer,
+    intellij_server: IntellijServer,
 }
 
 impl Extension for Java {
@@ -45,6 +50,7 @@ impl Extension for Java {
         Self {
             jdtls_server: JdtlsServer::new(),
             gradle_ls_server: GradleLsServer::new(),
+            intellij_server: IntellijServer::new(),
         }
     }
 
@@ -58,6 +64,7 @@ impl Extension for Java {
             GradleLsServer::SERVER_ID => {
                 self.gradle_ls_server.command(language_server_id, worktree)
             }
+            IntellijServer::SERVER_ID => self.intellij_server.command(language_server_id, worktree),
             id => Err(format!("Unknown language server: {id}")),
         }
     }
@@ -74,6 +81,9 @@ impl Extension for Java {
             GradleLsServer::SERVER_ID => self
                 .gradle_ls_server
                 .initialization_options(language_server_id, worktree),
+            IntellijServer::SERVER_ID => self
+                .intellij_server
+                .initialization_options(language_server_id, worktree),
             _ => Ok(None),
         }
     }
@@ -89,6 +99,9 @@ impl Extension for Java {
                 .workspace_configuration(language_server_id, worktree),
             GradleLsServer::SERVER_ID => self
                 .gradle_ls_server
+                .workspace_configuration(language_server_id, worktree),
+            IntellijServer::SERVER_ID => self
+                .intellij_server
                 .workspace_configuration(language_server_id, worktree),
             _ => Ok(None),
         }
@@ -133,7 +146,11 @@ impl Extension for Java {
         _user_provided_debug_adapter_path: Option<String>,
         worktree: &Worktree,
     ) -> zed_extension_api::Result<DebugAdapterBinary, String> {
-        if !self.jdtls_server.debugger.loaded() {
+        if intellij_debug::is_intellij_adapter(&adapter_name) {
+            return intellij_dap_binary(&adapter_name, config, worktree);
+        }
+
+        if self.jdtls_server.debugger.plugin_path().is_none() {
             return Err("Debugger plugin is not loaded".to_string());
         }
 
@@ -162,17 +179,7 @@ impl Extension for Java {
             )
             .map_err(|err| format!("Failed to prepare debug session: {err}"))?;
 
-        Ok(DebugAdapterBinary {
-            command: None,
-            arguments: vec![],
-            cwd: Some(workspace.clone()),
-            envs: vec![],
-            request_args: StartDebuggingRequestArguments {
-                request,
-                configuration,
-            },
-            connection: Some(zed::resolve_tcp_template(connection)?),
-        })
+        tcp_dap_binary(workspace, request, configuration, connection)
     }
 
     fn dap_request_kind(
@@ -180,22 +187,13 @@ impl Extension for Java {
         adapter_name: String,
         config: Value,
     ) -> Result<StartDebuggingRequestArgumentsRequest, String> {
-        if adapter_name != DEBUG_ADAPTER_NAME {
+        if adapter_name != DEBUG_ADAPTER_NAME && !intellij_debug::is_intellij_adapter(&adapter_name)
+        {
             return Err(format!(
                 "Cannot create binary for adapter \"{adapter_name}\""
             ));
         }
-
-        match config.get("request") {
-            Some(launch) if launch == "launch" => Ok(StartDebuggingRequestArgumentsRequest::Launch),
-            Some(attach) if attach == "attach" => Ok(StartDebuggingRequestArgumentsRequest::Attach),
-            Some(value) => Err(format!(
-                "Unexpected value for `request` key in Java debug adapter configuration: {value:?}"
-            )),
-            None => {
-                Err("Missing required `request` field in Java debug adapter configuration".into())
-            }
-        }
+        request_kind(&adapter_name, &config)
     }
 
     fn dap_locator_create_scenario(
@@ -212,7 +210,11 @@ impl Extension for Java {
         &mut self,
         config: zed::DebugConfig,
     ) -> zed::Result<zed::DebugScenario, String> {
-        if !self.jdtls_server.debugger.loaded() {
+        if intellij_debug::is_intellij_adapter(&config.adapter) {
+            return Ok(intellij_scenario(config));
+        }
+
+        if self.jdtls_server.debugger.plugin_path().is_none() {
             return Err("Debugger plugin is not loaded".to_string());
         }
 
@@ -256,6 +258,96 @@ impl Extension for Java {
                 Err("Java Extension doesn't support launching".to_string())
             }
         }
+    }
+}
+
+fn request_kind(
+    adapter_name: &str,
+    config: &Value,
+) -> Result<StartDebuggingRequestArgumentsRequest, String> {
+    match config.get("request") {
+        Some(launch) if launch == "launch" => Ok(StartDebuggingRequestArgumentsRequest::Launch),
+        Some(attach) if attach == "attach" => Ok(StartDebuggingRequestArgumentsRequest::Attach),
+        Some(value) => Err(format!(
+            "Unexpected value for `request` key in {adapter_name} debug adapter configuration: {value:?}"
+        )),
+        None => Err(format!(
+            "Missing required `request` field in {adapter_name} debug adapter configuration"
+        )),
+    }
+}
+
+/// Debug through the IntelliJ server's built-in DAP server: no extra process,
+/// Zed connects to the port `start_debug_server` returns.
+fn intellij_dap_binary(
+    adapter: &str,
+    config: DebugTaskDefinition,
+    worktree: &Worktree,
+) -> zed::Result<DebugAdapterBinary, String> {
+    let workspace = worktree.root_path();
+    let config = Value::from_str(&config.config)
+        .map_err(|err| format!("Invalid JSON configuration: {err}"))?;
+    let request = request_kind(adapter, &config)?;
+    let config = intellij_debug::resolve_gutter_test(config, &workspace)?;
+    let configuration = intellij_debug::prepare_config(
+        config,
+        &workspace,
+        adapter,
+        request,
+        zed::current_platform().0,
+    )?;
+    let connection = intellij_debug::start_session(&workspace)?;
+    tcp_dap_binary(workspace, request, configuration.to_string(), connection)
+}
+
+/// A debug adapter Zed reaches over TCP (the language server hosts it), so
+/// there is no process to start.
+fn tcp_dap_binary(
+    workspace: String,
+    request: StartDebuggingRequestArgumentsRequest,
+    configuration: String,
+    connection: TcpArgumentsTemplate,
+) -> zed::Result<DebugAdapterBinary, String> {
+    Ok(DebugAdapterBinary {
+        command: None,
+        arguments: vec![],
+        cwd: Some(workspace),
+        envs: vec![],
+        request_args: StartDebuggingRequestArguments {
+            request,
+            configuration,
+        },
+        connection: Some(zed::resolve_tcp_template(connection)?),
+    })
+}
+
+/// Scenario from Zed's "new session" form. The IntelliJ debugger attaches by
+/// JDWP port (not process id) and launches by main class (`program`).
+fn intellij_scenario(config: zed::DebugConfig) -> zed::DebugScenario {
+    let (label, debug_config) = match config.request {
+        zed::DebugRequest::Attach(_) => (
+            "Attach to JVM (localhost:5005)".to_string(),
+            json!({ "request": "attach", "hostName": "localhost", "port": 5005 }),
+        ),
+        zed::DebugRequest::Launch(launch) => {
+            let mut debug_config = json!({
+                "request": "launch",
+                "mainClass": launch.program,
+                "args": launch.args,
+                "env": launch.envs.into_iter().map(|(key, value)| (key, json!(value))).collect::<serde_json::Map<_, _>>(),
+            });
+            if let Some(cwd) = launch.cwd {
+                debug_config["cwd"] = json!(cwd);
+            }
+            (format!("Launch {}", launch.program), debug_config)
+        }
+    };
+    zed::DebugScenario {
+        adapter: config.adapter,
+        build: None,
+        tcp_connection: None,
+        label,
+        config: debug_config.to_string(),
     }
 }
 

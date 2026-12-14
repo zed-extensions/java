@@ -1,5 +1,5 @@
 [package]
-name = "java-lsp-proxy"
+name = "jdtls-proxy"
 version.workspace = true
 edition = "2021"
 description = "Native LSP proxy for the Zed Java extension"
@@ -7,16 +7,14 @@ license = "Apache-2.0"
 publish = false
 
 [[bin]]
-name = "java-lsp-proxy"
+name = "jdtls-proxy"
 path = "src/main.rs"
 
 [dependencies]
-hex = "0.4"
+java-proxy.workspace = true
 proxy-common = { workspace = true, features = ["tokio"] }
 tokio = { version = "1", features = ["rt", "io-std", "io-util", "macros", "net", "process", "sync", "time"] }
-serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-sha1 = "0.10"
 
 [dev-dependencies]
 tempfile = "3"
