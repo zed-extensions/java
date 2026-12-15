@@ -114,7 +114,6 @@ The extension requires `accept_eula` before downloading or starting the server. 
       "system_path": "/path/to/intellij-system",     // default: <OS cache dir>
       "check_updates": "always",                     // same semantics as for JDTLS
       "intellij_server_path": "/path/to/intellij-server-root", // skip the managed download
-      "eula_hash": "…",                              // only needed with intellij_server_path, see below
 
       // Server settings use the VS Code extension's keys, either dotted or
       // nested (both forms are equivalent). Unset keys use VS Code's defaults.
@@ -132,7 +131,7 @@ The extension requires `accept_eula` before downloading or starting the server. 
 
 **Licensing.** The VS Code extension activates licenses through its own UI, which Zed cannot show. Instead, provide a license key file through `license_file`, a floating license server through `license_server`, or activate it once from a terminal with the server's `license` command. The launcher is at `<server root>/bin/intellij-server`. The managed download lives in the extension work directory, for example `~/Library/Application Support/Zed/extensions/work/java/intellij/<version>/server` on macOS.
 
-**`intellij_server_path`** must point at the server root, the directory containing `bin/intellij-server` and `EULA.txt`. Zed extensions cannot read files outside their work directory, so with a custom path also set `eula_hash` to the first 16 hex digits of the SHA-256 of that `EULA.txt` (for example `shasum -a 256 EULA.txt | cut -c1-16`). `accept_eula: true` is still required.
+**`intellij_server_path`** points at the server root, the directory containing `bin/intellij-server` and `EULA.txt`. With `accept_eula: true`, the native proxy reads that installation’s agreement and passes its hash to the launcher. This works for both custom and managed installations.
 
 **Library sources.** Go-to-definition into the JDK or a dependency opens its source: the extension's proxy extracts the file from the source archive (`src.zip`, `*-sources.jar`) into a read-only, per-user cache in the system temp directory (`intellij_library_sources-<uid>/`, or `intellij_library_sources/` on Windows), which the OS cleans up. Links in hover documentation open the target in Zed; JDK Javadoc pages not shipped in `src.zip` open in the online JDK documentation. Libraries without sources are not decompiled yet.
 

@@ -14,7 +14,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use sha2::{Digest, Sha256};
 use zed_extension_api::{
     self as zed, Architecture, DownloadedFileType, LanguageServerId, Os, Worktree,
     current_platform, download_file,
@@ -24,7 +23,6 @@ use zed_extension_api::{
 };
 
 use crate::{
-    config::get_intellij_server_path,
     downloadable::Downloadable,
     util::{create_path_if_not_exists, promote_staged, staging_path, with_download_status},
 };
@@ -34,8 +32,6 @@ const INSTALL_PATH: &str = "intellij";
 const SERVER_DIR: &str = "server";
 const OPEN_VSX_EXTENSION: &str = "JetBrains/intellij-server";
 const DOWNLOAD_BASE: &str = "https://download.jetbrains.com/language-server/intellij-server";
-/// Number of hex characters of the EULA's SHA-256 the server expects in `--eula`.
-const EULA_HASH_LEN: usize = 16;
 
 pub struct Intellij;
 
@@ -114,14 +110,6 @@ impl Downloadable for Intellij {
         prune_old_versions(Path::new(INSTALL_PATH), version, os);
         Ok(server_dir)
     }
-
-    fn user_configured_path(
-        &self,
-        configuration: &Option<Value>,
-        worktree: &Worktree,
-    ) -> Option<String> {
-        get_intellij_server_path(configuration, worktree)
-    }
 }
 
 /// Path of the server launcher inside a server root.
@@ -131,21 +119,6 @@ pub fn launcher_path(server_root: &Path, os: Os) -> PathBuf {
         _ => "intellij-server",
     };
     server_root.join("bin").join(launcher)
-}
-
-/// The `--eula` argument: the leading hex digits of the SHA-256 of the
-/// server's bundled `EULA.txt`. Passing it records that the user accepted the
-/// exact agreement text shipped with this server build.
-pub fn eula_hash(server_root: &Path) -> zed::Result<String> {
-    let eula_path = server_root.join("EULA.txt");
-    let eula = fs::read(&eula_path)
-        .map_err(|err| format!("Failed to read {}: {err}", eula_path.display()))?;
-    Ok(hash_prefix(&eula))
-}
-
-fn hash_prefix(bytes: &[u8]) -> String {
-    let digest = hex::encode(Sha256::digest(bytes));
-    digest[..EULA_HASH_LEN].to_string()
 }
 
 fn get_json(url: &str) -> zed::Result<Value> {
@@ -309,12 +282,6 @@ mod tests {
             assert_eq!(platform_artifacts(platform).unwrap().1, suffix);
         }
         assert!(platform_artifacts((Os::Linux, Architecture::X86)).is_err());
-    }
-
-    #[test]
-    fn eula_hash_is_sha256_prefix() {
-        // sha256("abc") = ba7816bf8f01cfea414140de5dae2223...
-        assert_eq!(hash_prefix(b"abc"), "ba7816bf8f01cfea");
     }
 
     #[test]

@@ -526,6 +526,7 @@ dependencies = [
  "percent-encoding",
  "proxy-common",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "zip",
@@ -1362,13 +1363,11 @@ dependencies = [
 name = "zed_java"
 version = "6.8.31"
 dependencies = [
- "hex",
  "insta",
  "proxy-common",
  "regex",
  "serde",
  "serde_json",
- "sha2",
  "tree-sitter",
  "tree-sitter-java",
  "tree-sitter-kotlin",

@@ -34,7 +34,7 @@ use serde_json::Value;
 use std::{
     collections::HashMap,
     fs::{self, File},
-    io::{self, Read},
+    io::{self, BufReader, Read},
     path::{Component, Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -107,7 +107,18 @@ pub(crate) fn parse_jar_uri(uri: &str) -> Option<JarUri<'_>> {
 /// into the `file://` URI of its extracted copy. Returns whether anything
 /// changed.
 pub fn materialize_in(message: &mut Value, root: &Path) -> bool {
-    rewrite_fields(message, URI_KEYS, &mut |text| materialize_uri(text, root))
+    let mut sources = HashMap::<String, String>::new();
+    rewrite_fields(message, URI_KEYS, &mut |uri| {
+        if !uri.starts_with("jar:") {
+            return None;
+        }
+        if let Some(file_uri) = sources.get(uri) {
+            return Some(file_uri.clone());
+        }
+        let file_uri = materialize_uri(uri, root)?;
+        sources.insert(uri.to_owned(), file_uri.clone());
+        Some(file_uri)
+    })
 }
 
 /// Rewrite cached `file://` URI fields in an editor message back to the
@@ -386,7 +397,7 @@ fn archive_key(archive: &Path) -> String {
     sha1_hex(&archive.display().to_string())
 }
 
-type Archive = zip::ZipArchive<File>;
+type Archive = zip::ZipArchive<BufReader<File>>;
 
 struct OpenArchive {
     identity: ArchiveIdentity,
@@ -436,7 +447,7 @@ fn with_archive<T>(
             lsp_warn!("[library] cannot open {}: {error}", archive.display());
             Miss::Transient
         })?;
-        let zip = zip::ZipArchive::new(file).map_err(|error| {
+        let zip = zip::ZipArchive::new(BufReader::new(file)).map_err(|error| {
             lsp_warn!("[library] not a zip {}: {error}", archive.display());
             miss_for_zip_error(&error)
         })?;
@@ -881,6 +892,27 @@ mod tests {
             jar_uri_for_cached(&file_uri_to_path(&file_uri).unwrap(), &root),
             Some(uri)
         );
+        remove_dir(&dir);
+    }
+
+    #[test]
+    fn repeated_sources_are_revalidated_on_the_next_reply() {
+        let dir = temp_dir("repeated");
+        let root = dir.join("cache");
+        let archive = dir.join("src.zip");
+        make_zip(&archive, &[("A.java", "class A {}")]);
+        let uri = jar_uri(&archive, "A.java");
+        let reply = json!([{ "uri": uri }, { "targetUri": uri }]);
+        let mut first = reply.clone();
+        assert!(materialize_in(&mut first, &root));
+        assert_eq!(first[0]["uri"], first[1]["targetUri"]);
+        let path = file_uri_to_path(first[0]["uri"].as_str().unwrap()).unwrap();
+        make_writable(&path);
+        fs::remove_file(&path).unwrap();
+        let mut next = reply;
+        assert!(materialize_in(&mut next, &root));
+        assert_eq!(first, next);
+        assert_eq!(fs::read_to_string(path).unwrap(), "class A {}");
         remove_dir(&dir);
     }
 

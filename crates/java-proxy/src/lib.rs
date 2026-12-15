@@ -72,6 +72,10 @@ pub struct Routers {
 
 pub trait Backend: Send + 'static {
     const SERVER: JavaServer;
+    fn add_server_args(cmd: &mut Command, _launcher: &Path, args: &[String]) -> io::Result<()> {
+        cmd.args(args);
+        Ok(())
+    }
     fn start(
         writer: FrameWriter,
         reader: ChildStdout,
@@ -153,8 +157,8 @@ async fn run_proxy<B: Backend>(
     #[cfg(not(windows))]
     let mut cmd = Command::new(bin);
 
+    B::add_server_args(&mut cmd, Path::new(bin), child_args)?;
     let mut child = cmd
-        .args(child_args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())

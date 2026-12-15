@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use proxy_common::{
-    contract::{DECOMPILED_DIR, LIBRARY_SOURCES_DIR},
+    contract::{DECOMPILED_DIR, INTELLIJ_ACCEPT_EULA, LIBRARY_SOURCES_DIR},
     zed_file_uri,
 };
 use zed_extension_api::{
@@ -11,17 +11,17 @@ use zed_extension_api::{
 };
 
 use crate::{
-    config::{
-        configured_path, get_intellij_server_path, get_intellij_system_directory,
-        get_lsp_proxy_path, lsp_settings,
-    },
+    config::{get_lsp_proxy_path, lsp_settings, require_absolute},
     downloadable::Downloadable,
-    intellij::{Intellij, eula_hash, launcher_path},
+    intellij::{Intellij, launcher_path},
     intellij_config,
     jdtls::{default_cache_base_dir, per_worktree_dir},
     language_server::LanguageServer,
     native_binary::NativeBinary,
-    util::{ArgsStringOrList, get_curr_dir, path_to_string, refuse_cache_worktree, shell_env_var},
+    util::{
+        ArgsStringOrList, expand_home, get_curr_dir, path_to_string, refuse_cache_worktree,
+        shell_env_var,
+    },
 };
 
 /// Returned when the user listed `intellij` in `language_servers` (it is
@@ -79,38 +79,41 @@ impl LanguageServer for IntellijServer {
             return Err(NOT_ACCEPTED.to_string());
         }
 
-        let workdir = get_curr_dir()?;
-        let custom_install = get_intellij_server_path(&configuration, worktree);
-        let server_root = self
-            .intellij
-            .get_or_download(language_server_id, &configuration, worktree)
-            .map_err(|err| format!("Failed to get the IntelliJ language server: {err}"))?;
-        // Managed installs are relative to the extension work directory. A
-        // user-configured path is used as written: WASI path rules do not
-        // treat `C:\...` as absolute, so joining would corrupt it on Windows.
-        let server_root = if custom_install.is_some() {
-            server_root
-        } else {
-            workdir.join(server_root)
+        let os = current_platform().0;
+        let shell_env = worktree.shell_env();
+        let path_setting = |key| {
+            setting_str(&configuration, key)?
+                .map(|path| {
+                    expand_home(path.to_owned(), os, || {
+                        shell_env_var(&shell_env, "HOME").map(str::to_owned)
+                    })
+                })
+                .transpose()
         };
-
-        let launcher = launcher_path(&server_root, current_platform().0);
-        // `accept_eula: true` accepts the agreement shipped with the server
-        // build in use; the server verifies `--eula` against that agreement.
-        let shipped = eula_hash(&server_root);
-        let eula = if custom_install.is_some() {
-            custom_install_eula_hash(shipped, configured_eula_hash(&configuration))?
-        } else {
-            shipped?
-        };
+        let privacy = privacy_args(&configuration)?;
+        let inherited = shell_env_var(&shell_env, "IJ_JAVA_OPTIONS").map(str::to_owned);
+        let env = launch_env(&configuration, inherited, path_setting("license_file")?)?;
 
         // The server locks its system directory, so every worktree needs its own.
-        let system_parent = match get_intellij_system_directory(&configuration, worktree)? {
-            Some(parent) => PathBuf::from(parent),
+        let system_parent = match path_setting("system_path")? {
+            Some(path) => PathBuf::from(require_absolute("IntelliJ system_path", path, os)?),
             None => default_cache_base_dir(worktree)
                 .map_err(|err| format!("Failed to determine IntelliJ system path: {err}"))?,
         };
-        let system_path = system_path_in(&system_parent, &worktree.root_path());
+        let system_path = path_to_string(system_path_in(&system_parent, &worktree.root_path()))?;
+        let workdir = path_to_string(get_curr_dir()?)?;
+        // WASI treats Windows drive paths as relative. Join only managed installations.
+        let server_root = match path_setting("intellij_server_path")? {
+            Some(path) => PathBuf::from(path),
+            None => {
+                let root = self
+                    .intellij
+                    .get_or_download(language_server_id, &configuration, worktree)
+                    .map_err(|err| format!("Failed to get the IntelliJ language server: {err}"))?;
+                Path::new(&workdir).join(root)
+            }
+        };
+        let launcher = path_to_string(launcher_path(&server_root, os))?;
 
         // The proxy owns the server's stdio: it rewrites `jar:` library URIs
         // into openable files (`<workdir> <launcher> [launcher args...]`).
@@ -121,21 +124,14 @@ impl LanguageServer for IntellijServer {
             .map_err(|err| format!("Failed to get proxy binary path: {err}"))?;
 
         let mut args = vec![
-            path_to_string(&workdir)?,
-            path_to_string(&launcher)?,
+            workdir,
+            launcher,
+            INTELLIJ_ACCEPT_EULA.to_string(),
             "--stdio".to_string(),
-            "--eula".to_string(),
-            eula,
             "--system-path".to_string(),
-            path_to_string(&system_path)?,
+            system_path,
         ];
-        args.extend(privacy_args(&configuration)?);
-
-        let inherited_java_options =
-            shell_env_var(&worktree.shell_env(), "IJ_JAVA_OPTIONS").map(str::to_string);
-        let license_file = configured_path(&configuration, worktree, "/license_file");
-
-        let env = launch_env(&configuration, inherited_java_options, license_file)?;
+        args.extend(privacy);
         Ok(zed::Command {
             command: proxy_path,
             args,
@@ -182,34 +178,6 @@ fn is_eula_accepted(configuration: &Option<Value>) -> bool {
         .and_then(|configuration| configuration.pointer("/accept_eula"))
         .and_then(Value::as_bool)
         .unwrap_or(false)
-}
-
-/// The agreement hash of a custom install. Extensions cannot read outside
-/// their work directory, so unless the install's EULA.txt is readable the
-/// user states its hash with `eula_hash`; the server verifies `--eula`
-/// against the agreement it ships.
-fn custom_install_eula_hash(
-    shipped: zed::Result<String>,
-    configured: Option<String>,
-) -> zed::Result<String> {
-    shipped.or_else(|err| {
-        configured.ok_or_else(|| {
-            format!(
-                "{err}. Set `lsp.intellij.settings.eula_hash` to the first 16 hex digits of \
-                     the SHA-256 of the server's EULA.txt when using `intellij_server_path`"
-            )
-        })
-    })
-}
-
-/// Agreement hashes are hex; the server compares them case-insensitively.
-fn configured_eula_hash(configuration: &Option<Value>) -> Option<String> {
-    let hash = configuration
-        .as_ref()?
-        .pointer("/eula_hash")?
-        .as_str()?
-        .trim();
-    (!hash.is_empty()).then(|| hash.to_ascii_lowercase())
 }
 
 fn system_path_in(parent: &Path, worktree_root: &str) -> PathBuf {
@@ -270,8 +238,16 @@ fn initialization_options(
     Value::Object(options)
 }
 
-fn setting_str<'a>(configuration: &'a Option<Value>, key: &str) -> Option<&'a str> {
-    configuration.as_ref()?.get(key)?.as_str()
+fn setting_str<'a>(configuration: &'a Option<Value>, key: &str) -> zed::Result<Option<&'a str>> {
+    configuration
+        .as_ref()
+        .and_then(|settings| settings.get(key))
+        .map(|value| {
+            value
+                .as_str()
+                .ok_or_else(|| format!("Expected a string for `lsp.intellij.settings.{key}`"))
+        })
+        .transpose()
 }
 
 fn validated<'a>(
@@ -279,7 +255,7 @@ fn validated<'a>(
     key: &str,
     allowed: &[&str],
 ) -> zed::Result<Option<&'a str>> {
-    match setting_str(configuration, key) {
+    match setting_str(configuration, key)? {
         Some(value) if !allowed.contains(&value) => Err(format!(
             "Invalid `lsp.intellij.settings.{key}` value \"{value}\"; expected one of: {}",
             allowed.join(", ")
@@ -336,7 +312,7 @@ fn launch_env(
     if let Some(license_file) = license_file {
         env.push(("INTELLIJ_SERVER_LICENSE_FILE".to_string(), license_file));
     }
-    if let Some(license_server) = setting_str(configuration, "license_server") {
+    if let Some(license_server) = setting_str(configuration, "license_server")? {
         env.push((
             "JETBRAINS_LICENSE_SERVER".to_string(),
             license_server.to_string(),
@@ -388,31 +364,6 @@ mod tests {
             json!({ "accept_eula": "cd82e6cdaf2790f1" })
         )));
         assert!(is_eula_accepted(&Some(json!({ "accept_eula": true }))));
-        assert_eq!(
-            configured_eula_hash(&Some(json!({ "eula_hash": " AB12 " }))),
-            Some("ab12".into())
-        );
-        assert_eq!(
-            configured_eula_hash(&Some(json!({ "eula_hash": "" }))),
-            None
-        );
-    }
-
-    #[test]
-    fn custom_installs_resolve_the_agreement_they_ship() {
-        let unreadable = || Err::<String, String>("Failed to read /srv/EULA.txt".into());
-        // A readable EULA.txt is authoritative.
-        assert_eq!(
-            custom_install_eula_hash(Ok("aaa".into()), Some("bbb".into())),
-            Ok("aaa".into())
-        );
-        // Outside the work directory, the hash comes from `eula_hash`.
-        assert_eq!(
-            custom_install_eula_hash(unreadable(), Some("bbb".into())),
-            Ok("bbb".into())
-        );
-        let err = custom_install_eula_hash(unreadable(), None).unwrap_err();
-        assert!(err.contains("eula_hash"), "{err}");
     }
 
     #[test]
@@ -508,6 +459,20 @@ mod tests {
         );
         assert!(privacy_args(&Some(json!({ "region": "mars" }))).is_err());
         assert!(privacy_args(&Some(json!({ "data_sharing": "some" }))).is_err());
+        assert!(privacy_args(&Some(json!({ "region": 42 }))).is_err());
+    }
+
+    #[test]
+    fn rejects_malformed_launch_settings() {
+        assert!(launch_env(&Some(json!({ "jvm_args": false })), None, None).is_err());
+        assert!(launch_env(&Some(json!({ "license_server": 42 })), None, None).is_err());
+        for key in ["intellij_server_path", "system_path", "license_file"] {
+            assert!(
+                setting_str(&Some(json!({ (key): false })), key)
+                    .unwrap_err()
+                    .contains(key)
+            );
+        }
     }
 
     #[test]

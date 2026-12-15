@@ -46,6 +46,8 @@ pub struct ProxyRequest {
 /// Returns the registration name for this server and worktree.
 pub const PROXY_ID: &str = "zed/java/proxyId";
 pub const START_INTELLIJ_DEBUG: &str = "zed/intellij/startDebugSession";
+/// The extension passes this as the first launcher argument after explicit user acceptance.
+pub const INTELLIJ_ACCEPT_EULA: &str = "--accept-eula";
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]

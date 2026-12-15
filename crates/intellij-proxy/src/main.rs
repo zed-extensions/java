@@ -10,15 +10,17 @@ use java_proxy::{
 use proxy_common::{
     contains_subslice,
     contract::{
-        IntellijDebugSession, JavaServer, ProxyRequest, DECOMPILED_DIR, LIBRARY_SOURCES_DIR,
-        START_INTELLIJ_DEBUG,
+        IntellijDebugSession, JavaServer, ProxyRequest, DECOMPILED_DIR, INTELLIJ_ACCEPT_EULA,
+        LIBRARY_SOURCES_DIR, START_INTELLIJ_DEBUG,
     },
     encode_lsp, parse_lsp_content, raw_has_id, AsyncLspReader, FrameWriter, PendingResponses,
 };
 use serde_json::Value;
-use std::{io, path::Path, sync::Arc};
+use sha2::{Digest, Sha256};
+use std::{fs, io, path::Path, sync::Arc};
 use tokio::{
     io::AsyncRead,
+    process::Command,
     task::{spawn_blocking, JoinSet},
 };
 
@@ -30,6 +32,32 @@ fn main() {
 struct Intellij;
 impl Backend for Intellij {
     const SERVER: JavaServer = JavaServer::Intellij;
+    fn add_server_args(cmd: &mut Command, launcher: &Path, args: &[String]) -> io::Result<()> {
+        let args = match args {
+            [flag, rest @ ..] if flag == INTELLIJ_ACCEPT_EULA => {
+                let root = launcher.parent().and_then(Path::parent).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Expected an IntelliJ launcher under <install>/bin",
+                    )
+                })?;
+                let eula = root.join("EULA.txt");
+                let bytes = fs::read(&eula).map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("Cannot read {}: {error}", eula.display()),
+                    )
+                })?;
+                let digest = format!("{:x}", Sha256::digest(bytes));
+                cmd.args(["--eula", &digest[..16]]);
+                rest
+            }
+            _ => args,
+        };
+        cmd.args(args);
+        Ok(())
+    }
+
     fn start(
         writer: FrameWriter,
         reader: tokio::process::ChildStdout,
@@ -130,7 +158,7 @@ async fn run_output(
     while let Ok(Some(raw)) = reader.read_message().await {
         let has_jar = contains_subslice(&raw, b"\"jar:");
         let has_link = navigation_links::may_contain_links(&raw);
-        if raw_has_id(&raw) || has_jar || has_link {
+        if has_jar || has_link || (pending.has_owned_ids() && raw_has_id(&raw)) {
             if let Some(message) = parse_lsp_content(&raw) {
                 if pending.route(&message) {
                     continue;
@@ -232,6 +260,28 @@ fn route_intellij_input(raw: Vec<u8>) -> IntellijInput {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn accepted_agreement_comes_from_the_launchers_installation() {
+        let install = tempfile::tempdir().unwrap();
+        let launcher = install.path().join("bin/intellij-server");
+        let eula = install.path().join("EULA.txt");
+        let args = [INTELLIJ_ACCEPT_EULA.to_owned(), "--stdio".to_owned()];
+        let mut cmd = Command::new(&launcher);
+        let error = Intellij::add_server_args(&mut cmd, &launcher, &args).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(error.to_string().contains(&eula.display().to_string()));
+        for (bytes, hash) in [("abc", "ba7816bf8f01cfea"), ("abcd", "88d4266fd4e6338d")] {
+            fs::write(&eula, bytes).unwrap();
+            let mut cmd = Command::new(&launcher);
+            Intellij::add_server_args(&mut cmd, &launcher, &args).unwrap();
+            assert_eq!(
+                cmd.as_std().get_args().collect::<Vec<_>>(),
+                ["--eula", hash, "--stdio"]
+            );
+        }
+    }
+
     fn frame(message: &Value) -> Vec<u8> {
         encode_lsp(message).into_bytes()
     }
