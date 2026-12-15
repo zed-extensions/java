@@ -3,7 +3,7 @@ use serde_json::Value;
 /// Single-pass processing of completion items:
 /// - Sorts methods/functions by parameter count (prepends count to sortText)
 /// - Strips unsupported VS Code snippet variables ($TM_SELECTED_TEXT) from snippets
-pub fn process_completions(msg: &mut Value) {
+pub fn process_completions(msg: &mut Value) -> bool {
     let default_insert_text_format = msg
         .pointer("/result/itemDefaults/insertTextFormat")
         .and_then(Value::as_u64);
@@ -13,8 +13,9 @@ pub fn process_completions(msg: &mut Value) {
         None => None,
     };
 
-    let Some(items) = items else { return };
+    let Some(items) = items else { return false };
 
+    let mut changed = false;
     for item in items.iter_mut() {
         let kind = item.get("kind").and_then(|v| v.as_u64()).unwrap_or(0);
 
@@ -28,6 +29,7 @@ pub fn process_completions(msg: &mut Value) {
                 let count = count_params(detail);
                 let existing = item.get("sortText").and_then(|v| v.as_str()).unwrap_or("");
                 item["sortText"] = Value::String(format!("{count:02}{existing}"));
+                changed = true;
             }
             _ => {}
         }
@@ -37,31 +39,28 @@ pub fn process_completions(msg: &mut Value) {
             .and_then(Value::as_u64)
             .or(default_insert_text_format);
         if kind == 15 || insert_text_format == Some(2) {
-            sanitize_completion_item(item);
+            changed |= sanitize_completion_item(item);
         }
     }
+    changed
 }
 
-fn sanitize_completion_item(item: &mut Value) {
-    strip_tm_selected_text(item, "/textEditText");
-    strip_tm_selected_text(item, "/insertText");
-    strip_tm_selected_text(item, "/textEdit/newText");
-}
-
-fn strip_tm_selected_text(item: &mut Value, pointer: &str) {
-    if let Some(Value::String(text)) = item.pointer_mut(pointer) {
-        if text.contains("$TM_SELECTED_TEXT") {
-            *text = text.replace("$TM_SELECTED_TEXT", "");
+fn sanitize_completion_item(item: &mut Value) -> bool {
+    let mut changed = false;
+    for pointer in ["/textEditText", "/insertText", "/textEdit/newText"] {
+        if let Some(Value::String(text)) = item.pointer_mut(pointer) {
+            if text.contains("$TM_SELECTED_TEXT") {
+                *text = text.replace("$TM_SELECTED_TEXT", "");
+                changed = true;
+            }
         }
     }
+    changed
 }
 
 /// Sanitize a single resolved completion item (completionItem/resolve response).
-pub fn sanitize_resolved_completion(msg: &mut Value) {
-    let Some(result) = msg.get_mut("result") else {
-        return;
-    };
-    sanitize_completion_item(result);
+pub fn sanitize_resolved_completion(msg: &mut Value) -> bool {
+    msg.get_mut("result").is_some_and(sanitize_completion_item)
 }
 
 fn count_params(detail: &str) -> usize {

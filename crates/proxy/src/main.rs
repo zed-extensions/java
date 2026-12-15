@@ -51,28 +51,9 @@ impl TrackedRequest {
     }
 }
 
-#[derive(Default)]
-struct SuppressedResponses {
-    ids: HashSet<Value>,
-}
-
-impl SuppressedResponses {
-    fn insert(&mut self, id: Value) {
-        self.ids.insert(id);
-    }
-
-    fn contains(&self, id: &Value) -> bool {
-        self.ids.contains(id)
-    }
-
-    fn take(&mut self, id: &Value) -> bool {
-        self.ids.remove(id)
-    }
-}
-
 type TrackedRequests = Arc<Mutex<HashMap<Value, TrackedRequest>>>;
 type ActiveRewrites = Arc<Mutex<HashMap<Value, u64>>>;
-type SharedSuppressedResponses = Arc<Mutex<SuppressedResponses>>;
+type SharedSuppressedResponses = Arc<Mutex<HashSet<Value>>>;
 type LatestWorkspaceJob = Arc<Mutex<Option<u64>>>;
 
 use tokio::{io::AsyncRead, net::TcpListener, process::Command, time::timeout};
@@ -213,7 +194,7 @@ async fn run_proxy(
     // intercepted and rewritten.
     let tracked_ids: TrackedRequests = Arc::new(Mutex::new(HashMap::new()));
     let active_rewrites: ActiveRewrites = Arc::new(Mutex::new(HashMap::new()));
-    let suppressed_responses = Arc::new(Mutex::new(SuppressedResponses::default()));
+    let suppressed_responses = SharedSuppressedResponses::default();
     let latest_workspace_job = Arc::new(Mutex::new(None::<u64>));
 
     let stdin_context = StdinContext {
@@ -446,24 +427,28 @@ async fn run_jdtls_output(reader: impl AsyncRead + Unpin, context: StdoutContext
 }
 
 async fn route_jdtls_message(context: &StdoutContext, raw: Vec<u8>) -> OutputRoute {
-    // Notifications cannot be responses that the proxy needs to intercept.
-    if !raw_has_id(&raw) {
+    // A reply can only need routing after its request has been registered.
+    if (context.tracked.lock().unwrap().is_empty()
+        && context.suppressed.lock().unwrap().is_empty()
+        && !context.pending.has_owned_ids())
+        || !raw_has_id(&raw)
+    {
         return OutputRoute::Raw(raw);
     }
     let Some(message) = parse_lsp_content(&raw) else {
         return OutputRoute::Raw(raw);
     };
+    if message.get("method").is_some() {
+        return OutputRoute::Raw(raw);
+    }
     if context.pending.route(&message) {
         return OutputRoute::Consumed;
     }
     if message
         .get("id")
-        .is_some_and(|id| context.suppressed.lock().unwrap().take(id))
+        .is_some_and(|id| context.suppressed.lock().unwrap().remove(id))
     {
         return OutputRoute::Consumed;
-    }
-    if message.get("method").is_some() {
-        return OutputRoute::Raw(raw);
     }
     let Some(id) = message.get("id").cloned() else {
         return OutputRoute::Raw(raw);
@@ -501,8 +486,23 @@ async fn route_tracked_response(
     }
     if request.rewrite == RewriteKind::Completion {
         remove_tracked_request(&context.tracked, &id, request.token);
-        process_completions(&mut message);
-        return OutputRoute::Value(message);
+        return if process_completions(&mut message) {
+            OutputRoute::Value(message)
+        } else {
+            OutputRoute::Raw(raw)
+        };
+    }
+    // A Unicode escape can spell part of the scheme; the colon also matches escaped slashes.
+    if !contains_subslice(&raw, b"jdt:") && !contains_subslice(&raw, br"\u") {
+        remove_tracked_request(&context.tracked, &id, request.token);
+        clear_latest_workspace(&context.latest_workspace, request.token);
+        return if request.method == "completionItem/resolve"
+            && sanitize_resolved_completion(&mut message)
+        {
+            OutputRoute::Value(message)
+        } else {
+            OutputRoute::Raw(raw)
+        };
     }
 
     queue_rewrite_response(context, raw, message, id, request).await
@@ -762,7 +762,7 @@ mod tests {
                 pending,
                 tracked: Arc::new(Mutex::new(HashMap::new())),
                 active: Arc::new(Mutex::new(HashMap::new())),
-                suppressed: Arc::new(Mutex::new(SuppressedResponses::default())),
+                suppressed: SharedSuppressedResponses::default(),
                 latest_workspace: Arc::new(Mutex::new(None)),
                 decompile,
                 output: FrameWriter::start(tokio::io::sink()).0,
@@ -974,6 +974,12 @@ mod tests {
             .lock()
             .unwrap()
             .insert(suppressed_id.clone());
+        let server_request =
+            frame(&json!({"id": suppressed_id, "method": "workspace/configuration"}));
+        assert_eq!(
+            route_jdtls_message(&context, server_request.clone()).await,
+            OutputRoute::Raw(server_request)
+        );
         let suppressed_response = json!({ "jsonrpc": "2.0", "id": suppressed_id, "result": null });
         assert_eq!(
             route_jdtls_message(&context, frame(&suppressed_response)).await,
@@ -984,6 +990,47 @@ mod tests {
             .lock()
             .unwrap()
             .contains(&json!("superseded-request")));
+    }
+
+    #[tokio::test]
+    async fn forwards_unmodified_tracked_replies_and_retires_the_request() {
+        let fixture = RoutingFixture::new();
+        let input = fixture.stdin_context();
+        let output = fixture.stdout_context();
+        for (method, result) in [
+            (
+                "workspace/symbol",
+                json!([{"location":{"uri":"file:///project/A.java"}}]),
+            ),
+            ("textDocument/hover", json!({"contents":"documentation"})),
+            ("textDocument/completion", json!([{"label":"A","kind":7}])),
+            ("completionItem/resolve", json!({"label":"A"})),
+        ] {
+            track_zed_request(&input, &json!({"id":1, "method":method}));
+            let raw = frame(&json!({"id":1,"result":result}));
+            assert_eq!(
+                route_jdtls_message(&output, raw.clone()).await,
+                OutputRoute::Raw(raw)
+            );
+            assert!(fixture.tracked.lock().unwrap().is_empty());
+            assert!(output.latest_workspace.lock().unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn escaped_jdt_scheme_still_reaches_the_decompiler() {
+        let fixture = RoutingFixture::new();
+        let input = fixture.stdin_context();
+        let output = fixture.stdout_context();
+        track_zed_request(&input, &json!({"id":2,"method":"textDocument/definition"}));
+        let body = r#"{"id":2,"result":{"uri":"\u006adt:\/\/contents/A.class"}}"#;
+        let raw = format!("Content-Length: {}\r\n\r\n{body}", body.len()).into_bytes();
+        assert_eq!(
+            route_jdtls_message(&output, raw).await,
+            OutputRoute::Consumed
+        );
+        assert!(fixture.tracked.lock().unwrap().is_empty());
+        fixture.decompile.shutdown().await;
     }
 
     #[tokio::test]
@@ -1130,15 +1177,15 @@ mod tests {
 
     #[test]
     fn suppressed_response_ids_remain_owned_until_the_response_arrives() {
-        let mut suppressed = SuppressedResponses::default();
+        let mut suppressed = HashSet::new();
         for id in 0..=1024 {
             suppressed.insert(json!(id));
         }
 
         assert!(suppressed.contains(&json!(0)));
-        assert!(suppressed.take(&json!(0)));
+        assert!(suppressed.remove(&json!(0)));
         assert!(!suppressed.contains(&json!(0)));
-        assert!(suppressed.take(&json!(1024)));
+        assert!(suppressed.remove(&json!(1024)));
     }
 
     #[test]

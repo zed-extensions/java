@@ -22,6 +22,11 @@ impl PendingResponses {
         Self::default()
     }
 
+    /// Includes dispatched requests whose caller has already timed out.
+    pub fn has_owned_ids(&self) -> bool {
+        !self.state.lock().unwrap().owned.is_empty()
+    }
+
     pub async fn request(
         &self,
         writer: &crate::FrameWriter,
@@ -193,7 +198,9 @@ mod tests {
                 .as_bytes()
         );
         let late_reply = json!({ "id": id, "result": null });
+        assert!(pending.has_owned_ids());
         assert!(pending.route(&late_reply));
+        assert!(!pending.has_owned_ids());
         assert!(!pending.route(&late_reply));
         task.await.unwrap().unwrap();
     }

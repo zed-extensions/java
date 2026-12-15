@@ -16,7 +16,7 @@ use zed_extension_api::{
 };
 
 use crate::{
-    config::{get_jdtls_data_directory, get_lombok_jar, is_java_autodownload},
+    config::{get_jdtls_data_directory, is_java_autodownload, jdtls_string_setting},
     downloadable::Downloadable,
     jdk::Jdk,
     util::{
@@ -223,39 +223,61 @@ impl Downloadable for Lombok {
         self.cached_path = Some(jar_path.clone());
         Ok(jar_path)
     }
-
-    fn user_configured_path(
-        &self,
-        configuration: &Option<Value>,
-        worktree: &Worktree,
-    ) -> Option<String> {
-        get_lombok_jar(configuration, worktree)
-    }
 }
 
 // --- JDTLS launch utilities ---
 
 /// Parse a JVM memory string (e.g. "2G", "512m", "1024k") into bytes.
 fn parse_memory_value(s: &str) -> Option<u64> {
-    let s = s.trim();
     let (num, multiplier) = match s.as_bytes().last()? {
+        b't' | b'T' => (&s[..s.len() - 1], 1_u64 << 40),
         b'g' | b'G' => (&s[..s.len() - 1], 1024 * 1024 * 1024),
         b'm' | b'M' => (&s[..s.len() - 1], 1024 * 1024),
         b'k' | b'K' => (&s[..s.len() - 1], 1024),
         _ => (s, 1),
     };
-    num.parse::<u64>().ok().map(|n| n * multiplier)
+    let (digits, radix) = match num.strip_prefix("0x").or_else(|| num.strip_prefix("0X")) {
+        Some(hex) => (hex, 16),
+        None => (num, 10),
+    };
+    if digits.starts_with('+') {
+        return None;
+    }
+    u64::from_str_radix(digits, radix)
+        .ok()?
+        .checked_mul(multiplier)
 }
 
-pub fn build_jdtls_launch_args(
-    jdtls_path: &Path,
-    jdtls_data_path: &Path,
+pub fn jdtls_heap_args(configuration: &Option<Value>) -> zed::Result<Vec<String>> {
+    let size = |key| -> zed::Result<Option<(&str, u64)>> {
+        jdtls_string_setting(configuration, key)?
+            .map(|value| {
+                parse_memory_value(value)
+                    .map(|bytes| (value, bytes))
+                    .ok_or_else(|| format!("Invalid JDTLS {key} heap size: {value}"))
+            })
+            .transpose()
+    };
+    let mut min = size("min_memory")?.unwrap_or(("1G", 1 << 30));
+    let mut max = size("max_memory")?;
+    if let Some(max) = &mut max
+        && min.1 > max.1
+    {
+        std::mem::swap(&mut min, max);
+    }
+    let mut args = vec![format!("-Xms{}", min.0)];
+    if let Some((max, _)) = max {
+        args.push(format!("-Xmx{max}"));
+    }
+    Ok(args)
+}
+
+pub fn jdtls_java_executable(
     configuration: &Option<Value>,
     worktree: &Worktree,
-    jvm_args: Vec<String>,
     language_server_id: &LanguageServerId,
     jdk: &mut Jdk,
-) -> zed::Result<Vec<String>> {
+) -> zed::Result<String> {
     let mut java_executable = get_java_executable(configuration, worktree, language_server_id)
         .map_err(|err| format!("Failed to locate Java executable for JDTLS: {err}"))?;
     let mut java_major_version = get_java_major_version(&java_executable)
@@ -277,6 +299,15 @@ pub fn build_jdtls_launch_args(
         }
     }
 
+    path_to_string(java_executable)
+}
+
+pub fn build_jdtls_launch_args(
+    jdtls_path: &Path,
+    jdtls_data_path: String,
+    java_executable: String,
+    jvm_args: Vec<String>,
+) -> zed::Result<Vec<String>> {
     let extension_workdir = get_curr_dir()
         .map_err(|err| format!("Failed to get extension working directory: {err}"))?;
 
@@ -288,7 +319,7 @@ pub fn build_jdtls_launch_args(
     })?;
 
     let mut args = vec![
-        path_to_string(java_executable)?,
+        java_executable,
         "-Declipse.application=org.eclipse.jdt.ls.core.id1".to_string(),
         "-Dosgi.bundles.defaultStartLevel=4".to_string(),
         "-Declipse.product=org.eclipse.jdt.ls.core.product".to_string(),
@@ -302,23 +333,6 @@ pub fn build_jdtls_launch_args(
         "-Djava.import.generatesMetadataFilesAtProjectRoot=false".to_string(),
         "-Djava.net.preferIPv4Stack=true".to_string(),
     ];
-    {
-        let mut min =
-            crate::config::get_min_memory(configuration).unwrap_or_else(|| "1G".to_string());
-        let mut max = crate::config::get_max_memory(configuration);
-        if let Some(ref max_val) = max
-            && let (Some(min_bytes), Some(max_bytes)) =
-                (parse_memory_value(&min), parse_memory_value(max_val))
-            && min_bytes > max_bytes
-            && let Some(max) = max.as_mut()
-        {
-            std::mem::swap(&mut min, max);
-        }
-        args.push(format!("-Xms{min}"));
-        if let Some(max_val) = max {
-            args.push(format!("-Xmx{max_val}"));
-        }
-    }
     args.extend(vec![
         "--add-modules=ALL-SYSTEM".to_string(),
         "--add-opens".to_string(),
@@ -332,11 +346,9 @@ pub fn build_jdtls_launch_args(
         path_to_string(jar_path)?,
         "-nosplash".to_string(),
     ]);
-    append_jdtls_data_args(&mut args, jdtls_data_path)?;
-    if java_major_version >= 24 {
-        args.push("-Djdk.xml.maxGeneralEntitySizeLimit=0".to_string());
-        args.push("-Djdk.xml.totalEntitySizeLimit=0".to_string());
-    }
+    append_jdtls_data_args(&mut args, jdtls_data_path);
+    args.push("-Djdk.xml.maxGeneralEntitySizeLimit=0".to_string());
+    args.push("-Djdk.xml.totalEntitySizeLimit=0".to_string());
     Ok(args)
 }
 
@@ -502,10 +514,8 @@ pub fn get_configured_jdtls_data_path(
     }))
 }
 
-pub fn append_jdtls_data_args(args: &mut Vec<String>, data_path: &Path) -> zed::Result<()> {
-    args.push("-data".to_string());
-    args.push(path_to_string(data_path)?);
-    Ok(())
+pub fn append_jdtls_data_args(args: &mut Vec<String>, path: String) {
+    args.extend(["-data".to_string(), path]);
 }
 
 pub fn get_default_jdtls_data_path(worktree: &Worktree) -> zed::Result<PathBuf> {
@@ -711,11 +721,36 @@ mod tests {
     }
 
     #[test]
+    fn heap_args_validate_sizes_before_launch_and_preserve_swapping() {
+        use serde_json::json;
+        assert_eq!(jdtls_heap_args(&None).unwrap(), ["-Xms1G"]);
+        let reversed = Some(json!({"min_memory": "2G", "max_memory": "0x100M"}));
+        assert_eq!(
+            jdtls_heap_args(&reversed).unwrap(),
+            ["-Xms0x100M", "-Xmx2G"]
+        );
+        assert_eq!(parse_memory_value("1T"), Some(1u64 << 40));
+        for value in [
+            json!(1),
+            json!(""),
+            json!("-3g"),
+            json!("2GB"),
+            json!("18446744073709551615G"),
+        ] {
+            assert!(
+                jdtls_heap_args(&Some(json!({"max_memory": value})))
+                    .unwrap_err()
+                    .contains("max_memory")
+            );
+        }
+    }
+
+    #[test]
     fn data_path_arguments_are_appended_as_a_pair() {
         let mut args = vec!["jdtls".to_string()];
         let data_path = Path::new("/tmp/custom-jdtls/jdtls-workspace");
 
-        append_jdtls_data_args(&mut args, data_path).unwrap();
+        append_jdtls_data_args(&mut args, path_to_string(data_path).unwrap());
 
         assert_eq!(
             args,

@@ -823,7 +823,11 @@ fn write_cached_source(directory: &Path, uri: &str, content: &[u8]) -> Option<St
     }
 }
 
-fn collect_jdt_location_uris(value: &Value, uris: &mut Vec<String>, seen: &mut HashSet<String>) {
+fn collect_jdt_location_uris<'a>(
+    value: &'a Value,
+    uris: &mut Vec<String>,
+    seen: &mut HashSet<&'a str>,
+) {
     match value {
         Value::Array(values) => {
             for value in values {
@@ -834,7 +838,7 @@ fn collect_jdt_location_uris(value: &Value, uris: &mut Vec<String>, seen: &mut H
             for (key, value) in object {
                 if matches!(key.as_str(), "uri" | "targetUri") {
                     if let Value::String(uri) = value {
-                        if uri.starts_with("jdt://") && seen.insert(uri.clone()) {
+                        if uri.starts_with("jdt://") && seen.insert(uri) {
                             uris.push(uri.clone());
                         }
                     }
@@ -898,16 +902,16 @@ fn is_jdt_uri_terminator(character: char) -> bool {
         )
 }
 
-fn collect_jdt_uris(value: &Value, uris: &mut Vec<String>, seen: &mut HashSet<String>) {
+fn collect_jdt_uris<'a>(value: &'a Value, uris: &mut Vec<String>, seen: &mut HashSet<&'a str>) {
     match value {
         Value::String(string) => {
             let mut rest = string.as_str();
             while let Some(position) = rest.find("jdt://") {
                 let tail = &rest[position..];
                 let end = jdt_uri_end(tail);
-                let uri = tail[..end].to_string();
-                if seen.insert(uri.clone()) {
-                    uris.push(uri);
+                let uri = &tail[..end];
+                if seen.insert(uri) {
+                    uris.push(uri.to_owned());
                 }
                 rest = &tail[end..];
             }
