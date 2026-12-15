@@ -1,28 +1,8 @@
-//! Debugging through the IntelliJ language server.
-//!
-//! intellij-server embeds IntelliJ's JVM debugger behind the Debug Adapter
-//! Protocol: `workspace/executeCommand "start_debug_server" [<workspace URI>]`
-//! returns a TCP port speaking DAP. Each IntelliJ debug adapter asks the
-//! server (through the proxy's HTTP side channel) for that port and hands Zed
-//! the configuration, shaped like the official VS Code client does
-//! (`registerDapServer`, `toLaunchArguments`, `withConsoleDefaults`):
-//!
-//! - the adapter (`intellij_jvm`, `intellij_gradle`, `intellij_bazel`) is
-//!   the debug type and selects the `tool` (`java`, `gradle`, `bazel`);
-//!   `gradleArgs`/`bazelArgs` become `toolArgs`, and a Bazel `target`
-//!   becomes `projectPath`;
-//! - `console` defaults to `integratedTerminal`;
-//! - a relative `cwd` is resolved against the worktree root.
-//!
-//! Gutter actions: the main-method button sends `mainClass` (built from the
-//! runnable's package and class captures) plus `file`. The test buttons send
-//! a `zedTest` target (file, row, kind, name); at launch it is resolved the way
-//! the VS Code client's test runner does: `intellij.jvm.discoverTestsInFile`
-//! finds the test node, `intellij.build` compiles test scope, and
-//! `intellij.jvm.resolveTestLaunch` returns the runner's main class, arguments
-//! and runtime class path (`configOf`).
-
-use proxy_common::{contract::JavaServer, zed_file_uri};
+//! Prepare IntelliJ launch and attach requests for the Java debugger.
+use proxy_common::{
+    contract::{DebugTool, IntellijDebugSession, JavaServer, START_INTELLIJ_DEBUG},
+    zed_file_uri,
+};
 use std::path::Path;
 
 use serde::de::DeserializeOwned;
@@ -32,21 +12,11 @@ use zed_extension_api::{
     serde_json::{Map, Value, json},
 };
 
-use crate::{config::is_absolute_data_directory, debugger::localhost_port, lsp};
-
-/// The plain JVM debug adapter (gutter actions use it).
-pub const JVM_ADAPTER: &str = "intellij_jvm";
-
-/// Debug adapters in `extension.toml`. Zed sends the adapter name as the DAP
-/// `adapterID`, and the server selects its launcher by that id, so the names
-/// must be the server's own debug types (as in the VS Code extension).
-const ADAPTERS: &[&str] = &[JVM_ADAPTER, "intellij_gradle", "intellij_bazel"];
+use crate::{
+    config::is_absolute_data_directory, debugger::localhost_port, lsp, test_debugger::TestTarget,
+};
 
 const DEFAULT_CONSOLE: &str = "integratedTerminal";
-
-pub fn is_intellij_adapter(name: &str) -> bool {
-    ADAPTERS.contains(&name)
-}
 
 /// `workspace/executeCommand` on the IntelliJ server running for `workspace`.
 fn execute_command<T: DeserializeOwned>(
@@ -64,18 +34,25 @@ fn execute_command<T: DeserializeOwned>(
 }
 
 /// Ask the IntelliJ server running for `workspace` to start a DAP server.
-pub fn start_session(workspace: &str) -> zed::Result<TcpArgumentsTemplate> {
+pub fn start_session(workspace: &str, tool: DebugTool) -> zed::Result<TcpArgumentsTemplate> {
     let root_uri = zed_file_uri(workspace, current_platform().0 == Os::Windows);
-    let port = execute_command(workspace, "start_debug_server", json!(root_uri))?;
+    let port = lsp::request_to(
+        JavaServer::Intellij,
+        workspace,
+        START_INTELLIJ_DEBUG,
+        json!(IntellijDebugSession {
+            workspace_uri: root_uri,
+            tool
+        }),
+    )?;
     Ok(localhost_port(port))
 }
 
-/// Complete a debug configuration for one of [`ADAPTERS`]; `request` is the
-/// already validated `request` field.
+/// Complete the Java configuration for the selected JetBrains launcher.
 pub fn prepare_config(
     config: Value,
     workspace: &str,
-    adapter: &str,
+    tool: DebugTool,
     request: Request,
     os: Os,
 ) -> zed::Result<Value> {
@@ -83,8 +60,8 @@ pub fn prepare_config(
         return Err("IntelliJ debug configuration must be a JSON object".into());
     };
     match request {
-        Request::Launch => prepare_launch(&mut config, workspace, adapter, os)?,
-        Request::Attach => prepare_attach(&mut config, adapter)?,
+        Request::Launch => prepare_launch(&mut config, workspace, tool, os)?,
+        Request::Attach => prepare_attach(&mut config, tool)?,
     }
     Ok(Value::Object(config))
 }
@@ -92,32 +69,25 @@ pub fn prepare_config(
 fn prepare_launch(
     config: &mut Map<String, Value>,
     workspace: &str,
-    adapter: &str,
+    tool: DebugTool,
     os: Os,
 ) -> zed::Result<()> {
-    if let Some(main_class) = normalized_main_class(config) {
-        config.insert("mainClass".into(), json!(main_class));
+    if let Some(file) = config.remove("mainFile") {
+        config.insert("file".into(), file);
     }
-    if config
-        .get("mainClass")
-        .and_then(Value::as_str)
-        .is_none_or(str::is_empty)
-    {
-        return Err("The IntelliJ \"launch\" configuration requires \"mainClass\"".into());
+    let main_class = normalized_main_class(config)
+        .ok_or("Set mainClass to the fully qualified class name for an IntelliJ launch.")?;
+    config.insert("mainClass".into(), json!(main_class));
+    for key in ["args", "vmArgs"] {
+        if config.get(key).is_some_and(Value::is_string) {
+            return Err(format!(
+                "Use a JSON array of strings for {key} when launching with IntelliJ."
+            ));
+        }
     }
-    // The VS Code client's `tool` for each debug type (`TOOL_BY_DEBUG_TYPE`)
-    // and the setting holding that tool's arguments.
-    let (tool, tool_args) = match adapter {
-        "intellij_gradle" => ("gradle", Some("gradleArgs")),
-        "intellij_bazel" => ("bazel", Some("bazelArgs")),
-        _ => ("java", None),
-    };
-    config.insert("type".into(), json!(adapter));
+    config.insert("type".into(), json!(tool.adapter_id()));
     config.insert("tool".into(), json!(tool));
-    if let Some(args) = tool_args.and_then(|key| config.get(key)).cloned() {
-        config.insert("toolArgs".into(), args);
-    }
-    if tool == "bazel"
+    if tool == DebugTool::Bazel
         && let Some(target) = config.get("target").cloned()
     {
         config.insert("projectPath".into(), target);
@@ -134,16 +104,18 @@ fn prepare_launch(
     Ok(())
 }
 
-fn prepare_attach(config: &mut Map<String, Value>, adapter: &str) -> zed::Result<()> {
-    if adapter != JVM_ADAPTER {
-        return Err(format!(
-            "`{adapter}` only launches; attach with the `{JVM_ADAPTER}` adapter"
-        ));
+fn prepare_attach(config: &mut Map<String, Value>, tool: DebugTool) -> zed::Result<()> {
+    if tool != DebugTool::Java {
+        return Err("Gradle and Bazel only support launch. Use a JVM port for attach.".into());
     }
-    if !config.get("port").is_some_and(Value::is_u64) {
-        return Err("The IntelliJ \"attach\" configuration requires \"port\"".into());
+    if !config
+        .get("port")
+        .and_then(Value::as_u64)
+        .is_some_and(|port| (1..=65535).contains(&port))
+    {
+        return Err("Set port to the JVM's JDWP port (1–65535) for an IntelliJ attach.".into());
     }
-    config.insert("type".into(), json!(adapter));
+    config.insert("type".into(), json!(tool.adapter_id()));
     config
         .entry("hostName")
         .or_insert_with(|| json!("localhost"));
@@ -155,13 +127,13 @@ fn prepare_attach(config: &mut Map<String, Value>, adapter: &str) -> zed::Result
 /// stray dots, and fall back to the file stem for Java's implicitly declared
 /// classes (a top-level `void main()` without a class).
 fn normalized_main_class(config: &Map<String, Value>) -> Option<String> {
-    let main_class = config.get("mainClass")?.as_str()?.trim_matches('.');
-    if !main_class.is_empty() && !main_class.ends_with('.') {
-        return Some(main_class.to_string());
+    let main = config.get("mainClass")?.as_str()?;
+    if !main.trim_matches('.').is_empty() && !main.ends_with('.') {
+        return Some(main.trim_start_matches('.').to_owned());
     }
-    let file = config.get("file")?.as_str()?;
-    let stem = Path::new(file).file_stem()?.to_str()?;
-    Some(stem.to_string())
+    let path = config.get("file")?.as_str()?.rsplit(['/', '\\']).next()?;
+    let stem = Path::new(path).file_stem()?.to_str()?;
+    Some(format!("{}{stem}", main.trim_start_matches('.')))
 }
 
 /// Where a gutter test button points, as filled in by the debug locator.
@@ -169,7 +141,7 @@ fn normalized_main_class(config: &Map<String, Value>) -> Option<String> {
 struct GutterTest {
     file: String,
     /// 0-based line of the test method or class name.
-    line: u64,
+    line: Option<u64>,
     /// `TEST` (method) or `SUITE` (class), as in the server's test nodes.
     kind: &'static str,
     name: String,
@@ -177,35 +149,34 @@ struct GutterTest {
 
 impl GutterTest {
     fn from_config(target: &Value) -> zed::Result<Self> {
-        let field = |key: &str| {
-            target
-                .get(key)
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .ok_or_else(|| format!("Gutter test target is missing \"{key}\""))
-        };
-        let row: u64 = field("row")?
-            .trim()
-            .parse()
-            .map_err(|err| format!("Gutter test target has an invalid row: {err}"))?;
-        let kind = match field("kind")?.as_str() {
-            "method" => "TEST",
-            "class" => "SUITE",
-            other => return Err(format!("Unknown gutter test kind \"{other}\"")),
+        let fields: TestTarget = serde_json::from_value(target.clone())
+            .map_err(|error| format!("Invalid Java test target: {error}"))?;
+        let line = target
+            .get("row")
+            .map(|row| {
+                row.as_str()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .and_then(|n| n.checked_sub(1))
+                    .ok_or_else(|| format!("Invalid gutter test row: {row}"))
+            })
+            .transpose()?;
+        let (kind, name) = match fields.method {
+            Some(method) => ("TEST", method),
+            None => ("SUITE", fields.class_name),
         };
         Ok(Self {
-            file: field("file")?,
-            line: row.saturating_sub(1),
+            file: fields.file,
+            line,
             kind,
-            name: field("name")?,
+            name,
         })
     }
 }
 
-/// If `config` is a gutter test target (`zedTest`), resolve it through the
+/// If `config` is a gutter test target (`testTarget`), resolve it through the
 /// server into a concrete launch configuration; otherwise return it as is.
 pub fn resolve_gutter_test(config: Value, workspace: &str) -> zed::Result<Value> {
-    let Some(target) = config.get("zedTest") else {
+    let Some(target) = config.get("testTarget") else {
         return Ok(config);
     };
     let test = GutterTest::from_config(target)?;
@@ -218,12 +189,7 @@ pub fn resolve_gutter_test(config: Value, workspace: &str) -> zed::Result<Value>
         json!({ "uri": file_uri }),
     )?;
     let node = pick_test_node(&nodes, &test).ok_or_else(|| {
-        format!(
-            "The IntelliJ server found no test \"{}\" at line {} of {}",
-            test.name,
-            test.line + 1,
-            test.file
-        )
+        format!("Could not identify a single IntelliJ test \"{}\" in {}. Set testTarget.row to its line.", test.name, test.file)
     })?;
 
     let build = command(
@@ -262,22 +228,24 @@ fn pick_test_node<'a>(nodes: &'a Value, test: &GutterTest) -> Option<&'a Value> 
         node.pointer(&format!("/range/{end}/line"))
             .and_then(Value::as_u64)
     };
-    of_kind()
-        .filter_map(|node| {
-            let (start, end) = (line_of(node, "start")?, line_of(node, "end")?);
-            (start <= test.line && test.line <= end).then_some((end - start, node))
-        })
-        .min_by_key(|(span, _)| *span)
-        .map(|(_, node)| node)
-        .or_else(|| {
-            of_kind().find(|node| {
-                node.get("displayName")
-                    .and_then(Value::as_str)
-                    .is_some_and(|name| {
-                        name == test.name || name.strip_suffix("()") == Some(test.name.as_str())
-                    })
+    if let Some(line) = test.line {
+        let by_line = of_kind()
+            .filter_map(|node| {
+                let (start, end) = (line_of(node, "start")?, line_of(node, "end")?);
+                (start..=end).contains(&line).then(|| (end - start, node))
             })
-        })
+            .min_by_key(|(span, _)| *span);
+        if let Some((_, node)) = by_line {
+            return Some(node);
+        }
+    }
+    let mut by_name = of_kind().filter(|node| {
+        node["displayName"]
+            .as_str()
+            .is_some_and(|name| name.strip_suffix("()").unwrap_or(name) == test.name)
+    });
+    let node = by_name.next()?;
+    by_name.next().is_none().then_some(node)
 }
 
 /// Shape a `resolveTestLaunch` result into a launch configuration, like the
@@ -307,19 +275,19 @@ mod tests {
 
     /// `prepare_config` with the request kind taken from the config, as
     /// `java.rs` does.
-    fn prepare(config: Value, adapter: &str) -> zed::Result<Value> {
+    fn prepare(config: Value, tool: DebugTool) -> zed::Result<Value> {
         let request = match config["request"].as_str() {
             Some("attach") => Request::Attach,
             _ => Request::Launch,
         };
-        prepare_config(config, "/p", adapter, request, Os::Linux)
+        prepare_config(config, "/p", tool, request, Os::Linux)
     }
 
     #[test]
     fn launch_defaults_mirror_the_vscode_client() {
         let config = prepare(
             json!({ "request": "launch", "mainClass": "example.App", "cwd": "sub" }),
-            JVM_ADAPTER,
+            DebugTool::Java,
         )
         .unwrap();
         assert_eq!(
@@ -336,13 +304,13 @@ mod tests {
     }
 
     #[test]
-    fn build_tools_map_their_arguments() {
+    fn gradle_and_bazel_forward_tool_args() {
         let gradle = prepare(
             json!({
                 "request": "launch", "mainClass": "a.B",
-                "gradleArgs": ["--offline"], "console": "internalConsole"
+                "toolArgs": ["--offline"], "console": "internalConsole"
             }),
-            "intellij_gradle",
+            DebugTool::Gradle,
         )
         .unwrap();
         assert_eq!(gradle["type"], json!("intellij_gradle"));
@@ -353,9 +321,9 @@ mod tests {
         let bazel = prepare(
             json!({
                 "request": "launch", "mainClass": "a.B",
-                "target": "//app:main", "bazelArgs": ["--config=dbg"]
+                "target": "//app:main", "toolArgs": ["--config=dbg"]
             }),
-            "intellij_bazel",
+            DebugTool::Bazel,
         )
         .unwrap();
         assert_eq!(bazel["type"], json!("intellij_bazel"));
@@ -366,24 +334,36 @@ mod tests {
     #[test]
     fn attach_requires_a_port() {
         let attach = json!({ "request": "attach", "port": 5005 });
-        let config = prepare(attach.clone(), JVM_ADAPTER).unwrap();
+        let config = prepare(attach.clone(), DebugTool::Java).unwrap();
         assert_eq!(config["hostName"], json!("localhost"));
-        assert_eq!(config["type"], json!(JVM_ADAPTER));
-        assert!(prepare(json!({ "request": "attach" }), JVM_ADAPTER).is_err());
+        assert_eq!(config["type"], json!(DebugTool::Java.adapter_id()));
+        assert!(prepare(json!({ "request": "attach" }), DebugTool::Java).is_err());
         // Only the JVM debugger attaches.
-        assert!(prepare(attach, "intellij_gradle").is_err());
+        assert!(prepare(attach, DebugTool::Gradle).is_err());
     }
 
     #[test]
     fn invalid_configurations_are_rejected() {
-        assert!(prepare(json!({ "request": "launch" }), JVM_ADAPTER).is_err());
-        assert!(prepare(json!([]), JVM_ADAPTER).is_err());
+        assert!(prepare(json!({ "request": "launch" }), DebugTool::Java).is_err());
+        assert!(prepare(json!([]), DebugTool::Java).is_err());
+        let file_only = json!({ "request": "launch", "mainFile": "/p/src/pkg/App.java" });
+        assert!(
+            prepare(file_only, DebugTool::Java)
+                .unwrap_err()
+                .contains("mainClass")
+        );
+        let quoted = json!({ "request": "launch", "mainClass": "A", "args": "--foo bar" });
+        assert!(
+            prepare(quoted, DebugTool::Java)
+                .unwrap_err()
+                .contains("args")
+        );
     }
 
     #[test]
     fn gutter_main_classes_are_normalized() {
         let main = |main_class: &str| {
-            prepare(json!({ "request": "launch", "mainClass": main_class, "file": "/p/src/Hello.java" }), JVM_ADAPTER)
+            prepare(json!({ "request": "launch", "mainClass": main_class, "mainFile": "/p/src/Hello.java" }), DebugTool::Java)
             .unwrap()["mainClass"]
                 .clone()
         };
@@ -391,6 +371,7 @@ mod tests {
         assert_eq!(main(".App"), json!("App"));
         assert_eq!(main("."), json!("Hello"));
         assert_eq!(main(""), json!("Hello"));
+        assert_eq!(main("example."), json!("example.Hello"));
     }
 
     fn nodes() -> Value {
@@ -412,7 +393,7 @@ mod tests {
     fn target(kind: &'static str, line: u64, name: &str) -> GutterTest {
         GutterTest {
             file: "/p/AppTest.java".into(),
-            line,
+            line: Some(line),
             kind,
             name: name.into(),
         }
@@ -433,22 +414,35 @@ mod tests {
     #[test]
     fn gutter_targets_parse_rows_as_one_based() {
         let test = GutterTest::from_config(&json!({
-            "file": "/p/AppTest.java", "row": "15", "kind": "method", "name": "subtracts"
+            "file": "/p/AppTest.java", "row": "15", "className": "AppTest", "method": "subtracts"
         }))
         .unwrap();
         assert_eq!(test, target("TEST", 14, "subtracts"));
+        let class =
+            GutterTest::from_config(&json!({ "file": "f", "className": "AppTest" })).unwrap();
+        assert_eq!(class.line, None);
+        assert_eq!(pick_test_node(&nodes(), &class).unwrap()["id"], "suite");
         assert!(
             GutterTest::from_config(
-                &json!({ "file": "f", "row": "x", "kind": "method", "name": "n" })
+                &json!({ "file": "f", "row": "x", "className":"C","method":"n" })
             )
             .is_err()
         );
         assert!(
-            GutterTest::from_config(
-                &json!({ "file": "f", "row": "1", "kind": "other", "name": "n" })
-            )
-            .is_err()
+            GutterTest::from_config(&json!({ "file": "f", "row": "1", "method":null })).is_err()
         );
+    }
+
+    #[test]
+    fn saved_test_targets_with_ambiguous_names_require_a_row() {
+        let test =
+            GutterTest::from_config(&json!({ "file": "f", "className": "C", "method": "same" }))
+                .unwrap();
+        let nodes = json!([
+            {"kind": "TEST", "displayName": "same()"},
+            {"kind": "TEST", "displayName": "same()"}
+        ]);
+        assert!(pick_test_node(&nodes, &test).is_none());
     }
 
     #[test]
@@ -479,7 +473,7 @@ mod tests {
         let config = prepare_config(
             json!({ "request": "launch", "mainClass": "a.B", "cwd": r"C:\work" }),
             "/p",
-            JVM_ADAPTER,
+            DebugTool::Java,
             Request::Launch,
             Os::Windows,
         )

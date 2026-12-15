@@ -3,7 +3,7 @@ use std::{
     path::Path,
 };
 
-use proxy_common::contract::{JavaServer, ProxyRequest};
+use proxy_common::contract::{DebugTool, JavaServer, PROXY_ID, ProxyRequest};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
 use zed_extension_api::{
@@ -62,6 +62,40 @@ where
     T: DeserializeOwned,
 {
     request_to(JavaServer::Jdtls, workspace, method, params)
+}
+
+/// A crashed proxy can leave a registration behind. Ask the listener to identify itself.
+pub fn debug_server(workspace: &str, tool: Option<DebugTool>) -> zed::Result<JavaServer> {
+    let ports = Path::new("proxy");
+    let intellij_registered = ports
+        .join(JavaServer::Intellij.port_file_name(workspace))
+        .is_file();
+    select_debug_server(tool, |server| {
+        let expected = server.port_file_name(workspace);
+        if !intellij_registered {
+            // Standalone JDTLS also works with proxies that predate the identity request.
+            return server == JavaServer::Jdtls && ports.join(expected).is_file();
+        }
+        request_to::<String>(server, workspace, PROXY_ID, Value::Null)
+            .is_ok_and(|id| id == expected)
+    })
+}
+
+fn select_debug_server(
+    tool: Option<DebugTool>,
+    mut is_running: impl FnMut(JavaServer) -> bool,
+) -> zed::Result<JavaServer> {
+    if tool.is_none() && is_running(JavaServer::Jdtls) {
+        return Ok(JavaServer::Jdtls);
+    }
+    if is_running(JavaServer::Intellij) {
+        return Ok(JavaServer::Intellij);
+    }
+    Err(match tool {
+        Some(_) => "The selected debug tool requires IntelliJ to be running for this worktree.",
+        None => "Start JDTLS or IntelliJ for this worktree before debugging.",
+    }
+    .into())
 }
 
 /// Send a request to the given server's proxy for `workspace`.
@@ -142,6 +176,27 @@ pub struct MainClassEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_java_sessions_prefer_a_live_jdtls_for_that_worktree() {
+        let preferred = select_debug_server(None, |server| {
+            assert_eq!(server, JavaServer::Jdtls, "a live JDTLS ends the search");
+            true
+        });
+        assert_eq!(preferred.unwrap(), JavaServer::Jdtls);
+        assert_eq!(
+            select_debug_server(None, |s| s == JavaServer::Intellij).unwrap(),
+            JavaServer::Intellij
+        );
+        assert!(select_debug_server(None, |_| false).is_err());
+        for tool in [DebugTool::Java, DebugTool::Gradle, DebugTool::Bazel] {
+            assert_eq!(
+                select_debug_server(Some(tool), |_| true).unwrap(),
+                JavaServer::Intellij
+            );
+            assert!(select_debug_server(Some(tool), |s| s == JavaServer::Jdtls).is_err());
+        }
+    }
 
     #[test]
     fn error_response_without_data_defaults_to_null() {

@@ -9,7 +9,10 @@ use java_proxy::{
 };
 use proxy_common::{
     contains_subslice,
-    contract::{JavaServer, ProxyRequest, DECOMPILED_DIR, LIBRARY_SOURCES_DIR},
+    contract::{
+        IntellijDebugSession, JavaServer, ProxyRequest, DECOMPILED_DIR, LIBRARY_SOURCES_DIR,
+        START_INTELLIJ_DEBUG,
+    },
     encode_lsp, parse_lsp_content, raw_has_id, AsyncLspReader, FrameWriter, PendingResponses,
 };
 use serde_json::Value;
@@ -42,13 +45,26 @@ impl Backend for Intellij {
         }
     }
     async fn request(channel: Channel, request: ProxyRequest) -> Value {
-        if request.method != "workspace/executeCommand"
-            || request.params["command"] != "start_debug_server"
-        {
+        if request.method != START_INTELLIJ_DEBUG {
             return channel.request(request).await;
         }
-        let params = request.params.clone();
-        let mut response = channel.request(request).await;
+        let session: IntellijDebugSession = match serde_json::from_value(request.params) {
+            Ok(session) => session,
+            Err(error) => {
+                return serde_json::json!({
+                    "error": { "code": -32602, "message": error.to_string() }
+                })
+            }
+        };
+        let params = serde_json::json!({
+            "command": "start_debug_server", "arguments": [session.workspace_uri]
+        });
+        let mut response = channel
+            .request(ProxyRequest {
+                method: "workspace/executeCommand".into(),
+                params: params.clone(),
+            })
+            .await;
         if let Some(adapter_port) = result_port(&response) {
             let reopen = move || {
                 let channel = channel.clone();
@@ -63,11 +79,13 @@ impl Backend for Intellij {
                     })
                 }
             };
-            match dap_relay::start(adapter_port, reopen).await {
+            match dap_relay::start(adapter_port, session.tool, reopen).await {
                 Ok(port) => response["result"] = port.into(),
-                Err(error) => java_proxy::lsp_warn!(
-                    "Cannot start the debug relay, connecting directly: {error}"
-                ),
+                Err(error) => {
+                    return serde_json::json!({
+                        "error": { "code": -32603, "message": format!("Cannot start the IntelliJ debug relay: {error}") }
+                    })
+                }
             }
         }
         response

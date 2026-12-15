@@ -13,12 +13,13 @@
 //! - editor → adapter: paths inside the library cache become their `jar:` URI
 //!   again (e.g. breakpoints set in an extracted library source).
 //!
-//! Messages without a `source` are forwarded byte for byte.
+//! The initialize request carries the selected JetBrains launcher ID on every connection.
 
 use crate::library_sources;
 use java_proxy::{json_walk, lsp_warn};
 use proxy_common::{
-    contains_subslice, encode_lsp, file_uri_to_path, parse_lsp_content, AsyncLspReader,
+    contains_subslice, contract::DebugTool, encode_lsp, file_uri_to_path, parse_lsp_content,
+    AsyncLspReader,
 };
 use serde_json::Value;
 use std::{future::Future, io, path::Path, time::Duration};
@@ -33,17 +34,19 @@ const ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub async fn start<F: Future<Output = io::Result<u16>> + Send + 'static>(
     adapter_port: u16,
+    tool: DebugTool,
     reopen: impl FnMut() -> F + Send + 'static,
 ) -> io::Result<u16> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let port = listener.local_addr()?.port();
-    tokio::spawn(serve(listener, adapter_port, reopen, ACCEPT_TIMEOUT));
+    tokio::spawn(serve(listener, adapter_port, tool, reopen, ACCEPT_TIMEOUT));
     Ok(port)
 }
 
 async fn serve<F: Future<Output = io::Result<u16>>>(
     listener: TcpListener,
     adapter_port: u16,
+    tool: DebugTool,
     mut reopen: impl FnMut() -> F,
     idle_timeout: Duration,
 ) {
@@ -63,7 +66,7 @@ async fn serve<F: Future<Output = io::Result<u16>>>(
                         }
                     },
                 };
-                sessions.spawn(relay_session(editor, port));
+                sessions.spawn(relay_session(editor, port, tool));
             }
             Some(result) = sessions.join_next(), if !sessions.is_empty() => {
                 if let Ok(Err(error)) = result {
@@ -75,21 +78,25 @@ async fn serve<F: Future<Output = io::Result<u16>>>(
     }
 }
 
-async fn relay_session(mut editor: TcpStream, adapter_port: u16) -> io::Result<()> {
+async fn relay_session(
+    mut editor: TcpStream,
+    adapter_port: u16,
+    tool: DebugTool,
+) -> io::Result<()> {
     let mut adapter = TcpStream::connect(("localhost", adapter_port)).await?;
     editor.set_nodelay(true)?;
     adapter.set_nodelay(true)?;
     let (editor_read, editor_write) = editor.split();
     let (adapter_read, adapter_write) = adapter.split();
     tokio::select! {
-        result = pump(editor_read, adapter_write, Direction::ToAdapter) => result,
+        result = pump(editor_read, adapter_write, Direction::ToAdapter(tool)) => result,
         result = pump(adapter_read, editor_write, Direction::ToEditor) => result,
     }
 }
 
 #[derive(Clone, Copy)]
 enum Direction {
-    ToAdapter,
+    ToAdapter(DebugTool),
     ToEditor,
 }
 
@@ -97,7 +104,7 @@ impl Direction {
     fn marker(self) -> &'static [u8] {
         match self {
             Self::ToEditor => b"\"source",
-            Self::ToAdapter => proxy_common::contract::LIBRARY_SOURCES_DIR.as_bytes(),
+            Self::ToAdapter(_) => proxy_common::contract::LIBRARY_SOURCES_DIR.as_bytes(),
         }
     }
 }
@@ -108,12 +115,14 @@ async fn pump(
     direction: Direction,
 ) -> io::Result<()> {
     let mut reader = AsyncLspReader::new(from);
+    let mut initializing = matches!(direction, Direction::ToAdapter(_));
     while let Some(raw) = reader.read_message().await? {
-        let frame = if contains_subslice(&raw, direction.marker()) {
-            tokio::task::spawn_blocking(move || rewrite_message(raw, direction)).await?
-        } else {
-            raw
-        };
+        let frame =
+            if std::mem::take(&mut initializing) || contains_subslice(&raw, direction.marker()) {
+                tokio::task::spawn_blocking(move || rewrite_message(raw, direction)).await?
+            } else {
+                raw
+            };
         to.write_all(&frame).await?;
         to.flush().await?;
     }
@@ -124,14 +133,23 @@ async fn pump(
 type PathRewrite = fn(&str, Option<&Path>) -> Option<String>;
 
 fn rewrite_message(raw: Vec<u8>, direction: Direction) -> Vec<u8> {
-    let root = library_sources::cache_root();
-    let rewrite: PathRewrite = match direction {
-        Direction::ToEditor => editor_path,
-        Direction::ToAdapter => adapter_path,
-    };
     let Some(mut message) = parse_lsp_content(&raw) else {
         return raw;
     };
+    let rewrite: PathRewrite = match direction {
+        Direction::ToAdapter(tool)
+            if message["type"] == "request" && message["command"] == "initialize" =>
+        {
+            if let Some(args) = message["arguments"].as_object_mut() {
+                args.insert("adapterID".into(), tool.adapter_id().into());
+                return encode_lsp(&message).into_bytes();
+            }
+            return raw;
+        }
+        Direction::ToAdapter(_) => adapter_path,
+        Direction::ToEditor => editor_path,
+    };
+    let root = library_sources::cache_root();
     if rewrite_sources(&mut message, &mut |path| rewrite(path, root)) {
         encode_lsp(&message).into_bytes()
     } else {
@@ -256,18 +274,27 @@ mod tests {
         let first = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let second = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let second_port = second.local_addr().unwrap().port();
-        let relay = start(first.local_addr().unwrap().port(), move || async move {
-            Ok(second_port)
-        })
+        let relay = start(
+            first.local_addr().unwrap().port(),
+            DebugTool::Gradle,
+            move || async move { Ok(second_port) },
+        )
         .await
         .unwrap();
         timeout(Duration::from_secs(5), async {
             for (seq, listener) in [first, second].into_iter().enumerate() {
                 let mut editor = TcpStream::connect(("127.0.0.1", relay)).await.unwrap();
                 let (mut adapter, _) = listener.accept().await.unwrap();
+                let init = json!({"seq":0, "type":"request", "command":"initialize", "arguments":{"adapterID":"Java", "clientID":"zed"}});
+                editor.write_all(encode_lsp(&init).as_bytes()).await.unwrap();
+                let mut adapter_reader = AsyncLspReader::new(&mut adapter);
+                let received = adapter_reader.read_message().await.unwrap().unwrap();
+                let init = parse_lsp_content(&received).unwrap();
+                assert_eq!(init["arguments"]["adapterID"], "intellij_gradle");
+                assert_eq!(init["arguments"]["clientID"], "zed");
                 let request = json!({"seq":seq, "type":"request", "command":"stackTrace"});
                 editor.write_all(encode_lsp(&request).as_bytes()).await.unwrap();
-                let received = AsyncLspReader::new(&mut adapter).read_message().await.unwrap().unwrap();
+                let received = adapter_reader.read_message().await.unwrap().unwrap();
                 assert_eq!(parse_lsp_content(&received).unwrap(), request);
                 let response = json!({"type":"response", "request_seq":seq, "body":{"stackFrames":[{"source":{"path":"file:///p/App.java"}}]}});
                 adapter.write_all(encode_lsp(&response).as_bytes()).await.unwrap();
@@ -287,6 +314,7 @@ mod tests {
         let task = tokio::spawn(serve(
             listener,
             port,
+            DebugTool::Java,
             move || std::future::ready(Ok(port)),
             idle,
         ));

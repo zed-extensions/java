@@ -179,11 +179,7 @@ async fn run_proxy<B: Backend>(
     let child_stdout = child.stdout.take().unwrap();
     let owned_id_prefix = format!("{proxy_id}-proxy-");
     let pending = Arc::new(PendingResponses::new());
-    let channel = Channel::new(
-        child_stdin.clone(),
-        pending.clone(),
-        owned_id_prefix.clone(),
-    );
+    let channel = Channel::new(child_stdin.clone(), pending.clone(), proxy_id);
     let Routers {
         input,
         output: mut server_pump,

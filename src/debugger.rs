@@ -50,6 +50,8 @@ struct JavaDebugLaunchConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     stop_on_entry: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    step_filters: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     no_debug: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     console: Option<String>,
@@ -77,6 +79,13 @@ impl JavaDebugLaunchConfig {
             return Ok(false);
         };
 
+        // The gutter's package or class capture can be empty (e.g. ".Main" or ".").
+        let class_hint = self
+            .main_class
+            .as_deref()
+            .map(|name| name.trim_start_matches('.'))
+            .filter(|name| !name.is_empty() && !name.ends_with('.'));
+
         let response = execute_command(
             "vscode.java.resolveMainMethod",
             json!([path_to_file_uri(main_file)]),
@@ -85,10 +94,10 @@ impl JavaDebugLaunchConfig {
         let entries: Vec<MainMethod> = serde_json::from_value(response)
             .map_err(|err| format!("Invalid main method response for {main_file}: {err}"))?;
         let mut entries = entries.into_iter().filter(|entry| {
-            self.main_class.as_ref().is_none_or(|main_class| {
-                main_class == &entry.main_class
+            class_hint.is_none_or(|main_class| {
+                main_class == entry.main_class
                     || (!main_class.contains('.')
-                        && entry.main_class.rsplit('.').next() == Some(main_class.as_str()))
+                        && entry.main_class.rsplit('.').next() == Some(main_class))
             }) && self
                 .project_name
                 .as_ref()
@@ -201,20 +210,20 @@ impl Debugger {
     pub fn inject_config(
         &self,
         worktree: &Worktree,
-        config_string: String,
+        mut config: Value,
         language_server_id: Option<&LanguageServerId>,
         test_bundle_host: Option<&Path>,
     ) -> zed::Result<(String, TcpArgumentsTemplate)> {
         let workspace_folder = worktree.root_path();
-        let config: Value = serde_json::from_str(&config_string)
-            .map_err(|err| format!("Failed to parse debug config: {err}"))?;
-
         if config
             .get("request")
             .and_then(Value::as_str)
             .is_some_and(|req| req != "launch")
         {
-            return Ok((config_string, self.start_session(&workspace_folder)?));
+            if config.get("port").is_some() && config.get("hostName").is_none() {
+                config["hostName"] = json!("localhost");
+            }
+            return Ok((config.to_string(), self.start_session(&workspace_folder)?));
         }
 
         let mut config = serde_json::from_value::<JavaDebugLaunchConfig>(config)
@@ -590,6 +599,23 @@ mod tests {
         assert_eq!(config["env"], json!({ "APP_MODE": "development" }));
         assert_eq!(config["args"], "hello");
         assert!(config.get("mainFile").is_none());
+    }
+
+    #[test]
+    fn jdtls_resolves_main_gutter_hints_with_an_empty_capture() {
+        for (hint, expected) in [
+            (".Main", "Main"),
+            (".", "Hello"),
+            ("example.", "example.Hello"),
+        ] {
+            let (config, result, _) = prepare_file_launch(
+                json!({"request":"launch", "mainFile":"/p/Hello.java", "mainClass":hint}),
+                json!([{"mainClass": expected}]),
+                json!(1),
+            );
+            assert!(result.unwrap());
+            assert_eq!(config.main_class.as_deref(), Some(expected));
+        }
     }
 
     #[test]

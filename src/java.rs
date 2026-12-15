@@ -18,6 +18,7 @@ mod test_debugger;
 mod test_support;
 mod util;
 
+use proxy_common::contract::{DebugTool, JavaServer};
 use std::str::FromStr;
 
 use zed_extension_api::{
@@ -146,34 +147,30 @@ impl Extension for Java {
         _user_provided_debug_adapter_path: Option<String>,
         worktree: &Worktree,
     ) -> zed_extension_api::Result<DebugAdapterBinary, String> {
-        if intellij_debug::is_intellij_adapter(&adapter_name) {
-            return intellij_dap_binary(&adapter_name, config, worktree);
-        }
-
-        if self.jdtls_server.debugger.plugin_path().is_none() {
-            return Err("Debugger plugin is not loaded".to_string());
-        }
-
         if adapter_name != DEBUG_ADAPTER_NAME {
-            return Err(format!(
-                "Cannot create binary for adapter \"{adapter_name}\""
-            ));
+            return Err(format!("Unknown Java debug adapter: {adapter_name}"));
         }
-
         let workspace = worktree.root_path();
-        let request = self
-            .dap_request_kind(
-                adapter_name,
-                Value::from_str(config.config.as_str())
-                    .map_err(|err| format!("Invalid JSON configuration: {err}"))?,
-            )
-            .map_err(|err| format!("Failed to determine debug request kind: {err}"))?;
+        let config = Value::from_str(&config.config)
+            .map_err(|err| format!("Invalid JSON configuration: {err}"))?;
+        let request = request_kind(&adapter_name, &config)?;
+        let tool = config
+            .get("tool")
+            .map(|value| serde_json::from_value::<DebugTool>(value.clone()))
+            .transpose()
+            .map_err(|e| format!("Invalid Java debug tool: {e}"))?;
+        if lsp::debug_server(&workspace, tool)? == JavaServer::Intellij {
+            return intellij_dap_binary(config, request, workspace, tool.unwrap_or_default());
+        }
+        if self.jdtls_server.debugger.plugin_path().is_none() {
+            return Err("JDTLS debugger plugin is not loaded".into());
+        }
         let (configuration, connection) = self
             .jdtls_server
             .debugger
             .inject_config(
                 worktree,
-                config.config,
+                config,
                 self.jdtls_server.language_server_id.as_ref(),
                 self.jdtls_server.test_bundle_host(&workspace),
             )
@@ -187,8 +184,7 @@ impl Extension for Java {
         adapter_name: String,
         config: Value,
     ) -> Result<StartDebuggingRequestArgumentsRequest, String> {
-        if adapter_name != DEBUG_ADAPTER_NAME && !intellij_debug::is_intellij_adapter(&adapter_name)
-        {
+        if adapter_name != DEBUG_ADAPTER_NAME {
             return Err(format!(
                 "Cannot create binary for adapter \"{adapter_name}\""
             ));
@@ -210,54 +206,10 @@ impl Extension for Java {
         &mut self,
         config: zed::DebugConfig,
     ) -> zed::Result<zed::DebugScenario, String> {
-        if intellij_debug::is_intellij_adapter(&config.adapter) {
-            return Ok(intellij_scenario(config));
+        if config.adapter != DEBUG_ADAPTER_NAME {
+            return Err(format!("Unknown Java debug adapter: {}", config.adapter));
         }
-
-        if self.jdtls_server.debugger.plugin_path().is_none() {
-            return Err("Debugger plugin is not loaded".to_string());
-        }
-
-        let workspace = self
-            .jdtls_server
-            .cached_workspace
-            .as_deref()
-            .ok_or("LSP workspace not initialized yet")?;
-
-        match config.request {
-            zed::DebugRequest::Attach(attach) => {
-                let debug_config = if let Some(process_id) = attach.process_id {
-                    json!({
-                        "request": "attach",
-                        "processId": process_id,
-                        "stopOnEntry": config.stop_on_entry
-                    })
-                } else {
-                    json!({
-                        "request": "attach",
-                        "hostName": "localhost",
-                        "port": 5005,
-                    })
-                };
-
-                Ok(zed::DebugScenario {
-                    adapter: config.adapter,
-                    build: None,
-                    tcp_connection: Some(
-                        self.jdtls_server
-                            .debugger
-                            .start_session(workspace)
-                            .map_err(|err| format!("Failed to start debug session: {err}"))?,
-                    ),
-                    label: "Attach to Java process".to_string(),
-                    config: debug_config.to_string(),
-                })
-            }
-
-            zed::DebugRequest::Launch(_launch) => {
-                Err("Java Extension doesn't support launching".to_string())
-            }
-        }
+        Ok(java_scenario(config))
     }
 }
 
@@ -277,26 +229,22 @@ fn request_kind(
     }
 }
 
-/// Debug through the IntelliJ server's built-in DAP server: no extra process,
-/// Zed connects to the port `start_debug_server` returns.
+/// Zed connects to the IntelliJ proxy's relay for the selected launcher.
 fn intellij_dap_binary(
-    adapter: &str,
-    config: DebugTaskDefinition,
-    worktree: &Worktree,
+    config: Value,
+    request: StartDebuggingRequestArgumentsRequest,
+    workspace: String,
+    tool: DebugTool,
 ) -> zed::Result<DebugAdapterBinary, String> {
-    let workspace = worktree.root_path();
-    let config = Value::from_str(&config.config)
-        .map_err(|err| format!("Invalid JSON configuration: {err}"))?;
-    let request = request_kind(adapter, &config)?;
     let config = intellij_debug::resolve_gutter_test(config, &workspace)?;
     let configuration = intellij_debug::prepare_config(
         config,
         &workspace,
-        adapter,
+        tool,
         request,
         zed::current_platform().0,
     )?;
-    let connection = intellij_debug::start_session(&workspace)?;
+    let connection = intellij_debug::start_session(&workspace, tool)?;
     tcp_dap_binary(workspace, request, configuration.to_string(), connection)
 }
 
@@ -321,14 +269,18 @@ fn tcp_dap_binary(
     })
 }
 
-/// Scenario from Zed's "new session" form. The IntelliJ debugger attaches by
-/// JDWP port (not process id) and launches by main class (`program`).
-fn intellij_scenario(config: zed::DebugConfig) -> zed::DebugScenario {
+/// Backend selection waits for get_dap_binary, where Zed supplies the worktree.
+fn java_scenario(config: zed::DebugConfig) -> zed::DebugScenario {
     let (label, debug_config) = match config.request {
-        zed::DebugRequest::Attach(_) => (
-            "Attach to JVM (localhost:5005)".to_string(),
-            json!({ "request": "attach", "hostName": "localhost", "port": 5005 }),
-        ),
+        zed::DebugRequest::Attach(attach) => {
+            let attach = match attach.process_id {
+                Some(pid) => json!({
+                    "request": "attach", "processId": pid, "stopOnEntry": config.stop_on_entry
+                }),
+                None => json!({ "request": "attach", "hostName": "localhost", "port": 5005 }),
+            };
+            ("Attach to JVM".to_owned(), attach)
+        }
         zed::DebugRequest::Launch(launch) => {
             let mut debug_config = json!({
                 "request": "launch",
@@ -339,6 +291,9 @@ fn intellij_scenario(config: zed::DebugConfig) -> zed::DebugScenario {
             if let Some(cwd) = launch.cwd {
                 debug_config["cwd"] = json!(cwd);
             }
+            if let Some(stop) = config.stop_on_entry {
+                debug_config["stopOnEntry"] = json!(stop);
+            }
             (format!("Launch {}", launch.program), debug_config)
         }
     };
@@ -346,9 +301,41 @@ fn intellij_scenario(config: zed::DebugConfig) -> zed::DebugScenario {
         adapter: config.adapter,
         build: None,
         tcp_connection: None,
-        label,
+        label: if config.label.is_empty() {
+            label
+        } else {
+            config.label
+        },
         config: debug_config.to_string(),
     }
 }
 
 register_extension!(Java);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_java_sessions_keep_the_attach_target_until_the_worktree_is_known() {
+        for pid in [None, Some(123)] {
+            let scenario = Java::new()
+                .dap_config_to_scenario(zed::DebugConfig {
+                    adapter: "Java".into(),
+                    label: "Server".into(),
+                    request: zed::DebugRequest::Attach(zed::AttachRequest { process_id: pid }),
+                    stop_on_entry: Some(true),
+                })
+                .unwrap();
+            assert_eq!(scenario.label, "Server");
+            assert_eq!(scenario.adapter, "Java");
+            assert!(scenario.tcp_connection.is_none());
+            let config: Value = serde_json::from_str(&scenario.config).unwrap();
+            let expected = match pid {
+                Some(pid) => json!({ "request": "attach", "processId": pid, "stopOnEntry": true }),
+                None => json!({ "request": "attach", "hostName": "localhost", "port": 5005 }),
+            };
+            assert_eq!(config, expected);
+        }
+    }
+}

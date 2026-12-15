@@ -43,6 +43,35 @@ pub struct ProxyRequest {
     pub params: Value,
 }
 
+/// Returns the registration name for this server and worktree.
+pub const PROXY_ID: &str = "zed/java/proxyId";
+pub const START_INTELLIJ_DEBUG: &str = "zed/intellij/startDebugSession";
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum DebugTool {
+    #[default]
+    Java,
+    Gradle,
+    Bazel,
+}
+
+impl DebugTool {
+    pub fn adapter_id(self) -> &'static str {
+        match self {
+            Self::Java => "intellij_jvm",
+            Self::Gradle => "intellij_gradle",
+            Self::Bazel => "intellij_bazel",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct IntellijDebugSession {
+    pub workspace_uri: String,
+    pub tool: DebugTool,
+}
+
 /// Folder the IntelliJ proxy extracts library sources into.
 pub const LIBRARY_SOURCES_DIR: &str = "intellij_library_sources";
 /// Folder the JDTLS proxy writes decompiled classes into.
