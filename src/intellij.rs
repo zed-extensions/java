@@ -33,6 +33,7 @@ const STABLE_RELEASE_MARKER: &str = ".stable-release";
 /// Directory (inside a version directory) holding the unpacked server.
 const SERVER_DIR: &str = "server";
 const OPEN_VSX_EXTENSION: &str = "JetBrains/intellij-server";
+const PRE_RELEASE_PROPERTY: &str = "Microsoft.VisualStudio.Code.PreRelease";
 const DOWNLOAD_BASE: &str = "https://download.jetbrains.com/language-server/intellij-server";
 
 pub struct Intellij;
@@ -114,58 +115,52 @@ fn record_stable_release(version_dir: &Path) -> zed::Result<()> {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ReleasePage {
-    extensions: Vec<ExtensionRelease>,
-    offset: usize,
-    total_size: usize,
+struct GalleryExtension {
+    versions: Vec<GalleryVersion>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ExtensionRelease {
+struct GalleryVersion {
     version: String,
-    target_platform: String,
-    pre_release: Option<bool>,
+    target_platform: Option<String>,
+    properties: Option<Vec<GalleryProperty>>,
+}
+
+#[derive(Deserialize)]
+struct GalleryProperty {
+    key: String,
 }
 
 fn stable_server_version(
     target: &str,
     mut fetch_json: impl FnMut(&str) -> zed::Result<Value>,
 ) -> zed::Result<String> {
-    // Open VSX orders versions newest first. Its "latest" alias includes prereleases.
-    let mut offset = 0;
-    let extension_version = loop {
-        let url = format!(
-            "https://open-vsx.org/api/v2/-/query?extensionId=JetBrains.intellij-server&targetPlatform={target}&includeAllVersions=true&size=50&offset={offset}"
-        );
-        let metadata = fetch_json(&url)
-            .map_err(|err| format!("Failed to query Open VSX for {OPEN_VSX_EXTENSION}: {err}"))?;
-        let page: ReleasePage = serde_json::from_value(metadata)
-            .map_err(|err| format!("Invalid Open VSX release list: {err}"))?;
-        if page.offset != offset {
-            return Err(format!(
-                "Unexpected Open VSX release list offset: {}",
-                page.offset
-            ));
-        }
-        if let Some(release) = page.extensions.iter().find(|release| {
-            release.pre_release == Some(false)
-                && release.target_platform == target
+    let metadata = fetch_json(&format!(
+        "https://open-vsx.org/vscode/gallery/{OPEN_VSX_EXTENSION}/latest"
+    ))
+    .map_err(|err| format!("Failed to query Open VSX for {OPEN_VSX_EXTENSION}: {err}"))?;
+    let gallery: GalleryExtension = serde_json::from_value(metadata)
+        .map_err(|err| format!("Invalid Open VSX Gallery response: {err}"))?;
+    // The Gallery returns the latest of each channel per platform. Stable
+    // entries omit the prerelease property from their populated property list.
+    let release = gallery
+        .versions
+        .iter()
+        .find(|release| {
+            let properties = release.properties.as_deref().unwrap_or_default();
+            release.target_platform.as_deref() == Some(target)
                 && is_numeric_version(&release.version)
-        }) {
-            break release.version.clone();
-        }
-        offset += page.extensions.len();
-        if page.extensions.is_empty() || offset >= page.total_size {
-            return Err(format!(
-                "No stable {OPEN_VSX_EXTENSION} release found for {target}"
-            ));
-        }
-    };
+                && !properties.is_empty()
+                && properties
+                    .iter()
+                    .all(|property| property.key != PRE_RELEASE_PROPERTY)
+        })
+        .ok_or_else(|| format!("No stable {OPEN_VSX_EXTENSION} release found for {target}"))?;
 
     let bundle = fetch_json(&format!(
-        "https://open-vsx.org/vscode/unpkg/{OPEN_VSX_EXTENSION}/{extension_version}/extension/server-bundle.json?target={target}"
+        "https://open-vsx.org/vscode/unpkg/{OPEN_VSX_EXTENSION}/{}/extension/server-bundle.json?target={target}",
+        release.version
     ))
     .map_err(|err| format!("Failed to read IntelliJ server bundle metadata: {err}"))?;
     bundle["version"]
@@ -353,6 +348,9 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    const GALLERY_URL: &str =
+        "https://open-vsx.org/vscode/gallery/JetBrains/intellij-server/latest";
+
     fn temp_dir(label: &str) -> PathBuf {
         crate::util::test_util::unique_temp_dir(&format!("intellij-{label}"))
     }
@@ -363,41 +361,41 @@ mod tests {
     }
 
     #[test]
-    fn resolves_the_first_stable_release_for_the_target_across_pages() {
+    fn resolves_the_platform_bundle_with_one_gallery_lookup() {
+        let bundle_url = "https://open-vsx.org/vscode/unpkg/JetBrains/intellij-server/1.0.245/extension/server-bundle.json?target=darwin-arm64";
+        let engine = json!({"key": "Microsoft.VisualStudio.Code.Engine", "value": "^1.105.1"});
+        let prerelease = json!({"key": "Microsoft.VisualStudio.Code.PreRelease", "value": "true"});
         let mut urls = Vec::new();
         let build = stable_server_version("darwin-arm64", |url| {
             urls.push(url.to_owned());
-            Ok(match urls.len() {
-                1 => json!({"offset": 0, "totalSize": 6, "extensions": [
-                    {"version": "1.0.260", "targetPlatform": "darwin-arm64", "preRelease": true},
-                    {"version": "1.0.259", "targetPlatform": "darwin-arm64"},
-                    {"version": "1.0.258", "targetPlatform": "linux-x64", "preRelease": false},
-                    {"version": "1.0.250-rc.1", "targetPlatform": "darwin-arm64", "preRelease": false}
-                ]}),
-                2 => json!({"offset": 4, "totalSize": 6, "extensions": [
-                    {"version": "1.0.245", "targetPlatform": "darwin-arm64", "preRelease": false},
-                    {"version": "1.0.162", "targetPlatform": "darwin-arm64", "preRelease": false}
-                ]}),
-                3 => json!({"version": "271.4960.0"}),
-                _ => panic!("unexpected request: {url}"),
-            })
+            if url == GALLERY_URL {
+                Ok(json!({"versions": [
+                    {"version": "1.0.260", "targetPlatform": "darwin-arm64", "properties": [engine, prerelease]},
+                    {"version": "1.0.250", "targetPlatform": "linux-x64", "properties": [engine]},
+                    {"version": "1.0.245", "targetPlatform": "darwin-arm64", "properties": [engine]}
+                ]}))
+            } else {
+                assert_eq!(url, bundle_url);
+                Ok(json!({"version": "271.4960.0"}))
+            }
         }).unwrap();
         assert_eq!(build, "271.4960.0");
-        assert!(urls[0].contains("extensionId=JetBrains.intellij-server&targetPlatform=darwin-arm64&includeAllVersions=true"));
-        assert!(urls[0].ends_with("&offset=0"));
-        assert!(urls[1].ends_with("&offset=4"));
-        assert_eq!(
-            urls[2],
-            "https://open-vsx.org/vscode/unpkg/JetBrains/intellij-server/1.0.245/extension/server-bundle.json?target=darwin-arm64"
-        );
+        assert_eq!(urls, [GALLERY_URL, bundle_url]);
     }
 
     #[test]
     fn no_stable_release_is_an_error_before_fetching_the_bundle() {
         let err = stable_server_version("linux-x64", |url| {
-            assert!(url.contains("/query?"));
-            Ok(json!({"offset": 0, "totalSize": 1, "extensions": [
-                {"version": "1.0.260", "targetPlatform": "linux-x64", "preRelease": true}
+            assert_eq!(url, GALLERY_URL);
+            Ok(json!({"versions": [
+                {"version": "1.0.260", "targetPlatform": "linux-x64", "properties": [
+                    {"key": "Microsoft.VisualStudio.Code.PreRelease", "value": "true"}
+                ]},
+                {"version": "1.0.259", "targetPlatform": "linux-x64"},
+                {"version": "1.0.258", "targetPlatform": "linux-x64", "properties": []},
+                {"version": "1.0.250-rc.1", "targetPlatform": "linux-x64", "properties": [
+                    {"key": "Microsoft.VisualStudio.Code.Engine", "value": "^1.105.1"}
+                ]}
             ]}))
         })
         .unwrap_err();
