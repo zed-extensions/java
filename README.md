@@ -129,7 +129,9 @@ The extension requires `accept_eula` before downloading or starting the server. 
 }
 ```
 
-**Licensing.** The VS Code extension activates licenses through its own UI, which Zed cannot show. Instead, provide a license key file through `license_file`, a floating license server through `license_server`, or activate it once from a terminal with the server's `license` command. The launcher is at `<server root>/bin/intellij-server`. The managed download lives in the extension work directory, for example `~/Library/Application Support/Zed/extensions/work/java/intellij/<version>/server` on macOS.
+**Licensing.** The VS Code extension activates licenses through its own UI, which Zed cannot show. Instead, provide a license key file through `license_file`, a floating license server through `license_server`, or activate it once from a terminal with the server's `license` command. The launcher is at `<server root>/bin/intellij-server`.
+
+**Managed releases.** The extension selects the newest JetBrains release that Open VSX marks stable for your platform and stores it under `intellij/` in the extension work directory. On the first update from an older installer, it checks the stable release online and reuses the installed build if it matches. Offline launches use a previously confirmed stable build.
 
 **`intellij_server_path`** points at the server root, the directory containing `bin/intellij-server` and `EULA.txt`. With `accept_eula: true`, the native proxy reads that installation’s agreement and passes its hash to the launcher. This works for both custom and managed installations.
 
