@@ -541,7 +541,10 @@ pub fn get_default_jdtls_data_path(worktree: &Worktree) -> zed::Result<PathBuf> 
             .map(|path| path.join("caches"))
     })?;
 
-    Ok(build_jdtls_data_path(&base_cachedir, &worktree.root_path()))
+    Ok(build_jdtls_data_path(
+        &base_cachedir.join("jdtls"),
+        &worktree.root_path(),
+    ))
 }
 
 fn build_jdtls_data_path(base_directory: &Path, cache_key: &str) -> PathBuf {
