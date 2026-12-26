@@ -46,6 +46,21 @@ pub struct ProxyRequest {
 /// Returns the registration name for this server and worktree.
 pub const PROXY_ID: &str = "zed/java/proxyId";
 pub const START_INTELLIJ_DEBUG: &str = "zed/intellij/startDebugSession";
+pub const START_TEST_RELAY: &str = "zed/javaTestRunner/start";
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartTestRelay {
+    pub adapter_port: std::num::NonZeroU16,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestSessionPorts {
+    pub dap_port: std::num::NonZeroU16,
+    pub result_port: std::num::NonZeroU16,
+}
+
 /// The extension passes this as the first launcher argument after explicit user acceptance.
 pub const INTELLIJ_ACCEPT_EULA: &str = "--accept-eula";
 
@@ -132,6 +147,24 @@ fn is_cache_root_name(part: &str, cache: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_relay_wire_format_uses_distinct_nonzero_ports() {
+        use serde_json::{from_value, json, to_value};
+        assert_eq!(START_TEST_RELAY, "zed/javaTestRunner/start");
+        let request: StartTestRelay = from_value(json!({"adapterPort": 4040})).unwrap();
+        assert_eq!(request.adapter_port.get(), 4040);
+        assert!(from_value::<StartTestRelay>(json!({"adapterPort": 0})).is_err());
+        let response: TestSessionPorts =
+            from_value(json!({"dapPort": 5050, "resultPort":6060})).unwrap();
+        assert_eq!(response.dap_port.get(), 5050);
+        assert_eq!(response.result_port.get(), 6060);
+        assert_eq!(
+            to_value(response).unwrap(),
+            json!({"dapPort":5050, "resultPort":6060})
+        );
+        assert!(from_value::<TestSessionPorts>(json!({"dapPort":1,"resultPort":65536})).is_err());
+    }
 
     #[test]
     fn recognizes_generated_layouts_without_reserving_project_names() {

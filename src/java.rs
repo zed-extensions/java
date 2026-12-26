@@ -165,9 +165,10 @@ impl Extension for Java {
         if lsp::debug_server(&workspace, tool)? == JavaServer::Intellij {
             return intellij_dap_binary(config, request, workspace, tool.unwrap_or_default());
         }
-        if self.jdtls_server.debugger.plugin_path().is_none() {
-            return Err("JDTLS debugger plugin is not loaded".into());
-        }
+        let debugger = self
+            .jdtls_server
+            .worktree_debugger(&workspace)
+            .ok_or("JDTLS debugger plugin is not loaded for this worktree")?;
         let (configuration, connection) = self
             .jdtls_server
             .debugger
@@ -175,7 +176,7 @@ impl Extension for Java {
                 worktree,
                 config,
                 self.jdtls_server.language_server_id.as_ref(),
-                self.jdtls_server.test_bundle_host(&workspace),
+                debugger.test_bundle_host.as_deref(),
             )
             .map_err(|err| format!("Failed to prepare debug session: {err}"))?;
 

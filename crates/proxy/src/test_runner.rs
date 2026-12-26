@@ -1,4 +1,4 @@
-use proxy_common::{encode_lsp, parse_lsp_content, AsyncLspReader};
+use proxy_common::{contract::TestSessionPorts, encode_lsp, parse_lsp_content, AsyncLspReader};
 use std::{collections::HashMap, io, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -43,12 +43,23 @@ async fn read_dap<R: AsyncRead + Unpin>(
         .transpose()
 }
 
-pub async fn start(adapter_port: u16) -> io::Result<(u16, u16)> {
+pub async fn start(adapter_port: std::num::NonZeroU16) -> io::Result<TestSessionPorts> {
     let dap = TcpListener::bind(("127.0.0.1", 0)).await?;
     let results = TcpListener::bind(("127.0.0.1", 0)).await?;
-    let ports = (dap.local_addr()?.port(), results.local_addr()?.port());
+    let ports = TestSessionPorts {
+        dap_port: dap
+            .local_addr()?
+            .port()
+            .try_into()
+            .map_err(io::Error::other)?,
+        result_port: results
+            .local_addr()?
+            .port()
+            .try_into()
+            .map_err(io::Error::other)?,
+    };
     tokio::spawn(async move {
-        if let Err(error) = serve(dap, results, adapter_port, CONNECT_TIMEOUT).await {
+        if let Err(error) = serve(dap, results, adapter_port.get(), CONNECT_TIMEOUT).await {
             java_proxy::lsp_warn!("Java test session ended: {error}");
         }
     });

@@ -1,7 +1,9 @@
 mod completions;
 mod decompile;
 use java_proxy::{http::Channel, lsp_warn, navigation_cache, Backend, Routers};
-use proxy_common::contract::{JavaServer, ProxyRequest, DECOMPILED_DIR, LIBRARY_SOURCES_DIR};
+use proxy_common::contract::{
+    JavaServer, ProxyRequest, StartTestRelay, DECOMPILED_DIR, LIBRARY_SOURCES_DIR, START_TEST_RELAY,
+};
 mod test_runner;
 
 use completions::{process_completions, sanitize_resolved_completion};
@@ -158,24 +160,18 @@ impl Backend for Jdtls {
         }
     }
     async fn request(channel: Channel, request: ProxyRequest) -> Value {
-        if request.method != "zed/javaTestRunner/start" {
+        if request.method != START_TEST_RELAY {
             return channel.request(request).await;
         }
-        let adapter_port = request.params["adapterPort"]
-            .as_u64()
-            .and_then(|port| u16::try_from(port).ok())
-            .filter(|port| *port > 0);
-        let result = match adapter_port {
-            Some(port) => crate::test_runner::start(port).await,
-            None => Err(io::Error::new(
+        let result = match serde_json::from_value::<StartTestRelay>(request.params) {
+            Ok(params) => test_runner::start(params.adapter_port).await,
+            Err(_) => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Invalid DAP port",
             )),
         };
         match result {
-            Ok((dap_port, result_port)) => serde_json::json!({
-                "result": { "dapPort": dap_port, "resultPort": result_port }
-            }),
+            Ok(ports) => json!({ "result": ports }),
             Err(error) => serde_json::json!({
                 "error": { "code": -32603, "message": error.to_string() }
             }),

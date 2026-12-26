@@ -1,6 +1,7 @@
 //! Test discovery and launch follow the upstream VS Code Java Test Runner protocol.
 //! https://github.com/microsoft/vscode-java-test/blob/0.47.0/src/controller/testController.ts
 
+use proxy_common::contract::TestSessionPorts;
 use serde::{Deserialize, Serialize};
 use zed_extension_api::{
     self as zed,
@@ -76,8 +77,9 @@ impl TestTarget {
     pub fn resolve(
         &self,
         runner_jar: Option<&str>,
+        start_relay: impl FnOnce() -> zed::Result<TestSessionPorts>,
         mut request: impl FnMut(&str, Value) -> zed::Result<Value>,
-    ) -> zed::Result<TestLaunch> {
+    ) -> zed::Result<(TestLaunch, TestSessionPorts)> {
         let response = request(
             "vscode.java.test.findTestTypesAndMethods",
             json!([path_to_file_uri(&self.file)]),
@@ -216,27 +218,20 @@ impl TestTarget {
             launch.program_arguments.extend(methods);
         }
 
-        let port = request("zed/javaTestRunner/start", json!({}))?
-            .as_u64()
-            .filter(|port| *port > 0 && *port <= u16::MAX as u64)
-            .ok_or("Invalid Java test runner socket port")?
-            .to_string();
-        if testng {
-            launch.program_arguments.insert(0, port);
-        } else if let Some(index) = launch
-            .program_arguments
-            .iter()
-            .rposition(|arg| arg == "-port")
-        {
-            let value = launch
-                .program_arguments
-                .get_mut(index + 1)
-                .ok_or("JUnit launch arguments contain -port without a value")?;
-            *value = port;
-        } else {
-            launch.program_arguments.extend(["-port".into(), port]);
+        let args = &mut launch.program_arguments;
+        if !testng && args.last().is_some_and(|arg| arg == "-port") {
+            return Err("JUnit launch arguments contain -port without a value".into());
         }
-        Ok(launch)
+        let ports = start_relay()?;
+        let port = ports.result_port.to_string();
+        if testng {
+            args.insert(0, port);
+        } else if let Some(index) = args.iter().rposition(|arg| arg == "-port") {
+            args[index + 1] = port;
+        } else {
+            args.extend(["-port".into(), port]);
+        }
+        Ok((launch, ports))
     }
 }
 
@@ -301,6 +296,13 @@ mod tests {
         }])
     }
 
+    fn start_relay() -> zed::Result<TestSessionPorts> {
+        Ok(TestSessionPorts {
+            dap_port: 23456.try_into().unwrap(),
+            result_port: 12345.try_into().unwrap(),
+        })
+    }
+
     fn arguments() -> Value {
         json!({"body": {
             "mainClass": "org.eclipse.jdt.internal.junit.runner.RemoteTestRunner",
@@ -314,19 +316,19 @@ mod tests {
     #[test]
     fn method_uses_jdt_handle_and_replaces_only_the_result_socket_port() {
         let mut calls = Vec::new();
-        let launch = target(Some("selected"))
-            .resolve(None, |command, params| {
+        let (launch, ports) = target(Some("selected"))
+            .resolve(None, start_relay, |command, params| {
                 calls.push((command.to_owned(), params.clone()));
                 Ok(match command {
                     "vscode.java.test.findTestTypesAndMethods" => discovery("0"),
                     "vscode.java.test.junit.argument" => arguments(),
                     "vscode.java.buildWorkspace" => json!(1),
-                    "zed/javaTestRunner/start" => json!(12345),
                     _ => panic!("Unexpected command: {command}"),
                 })
             })
             .unwrap();
 
+        assert_eq!(ports.dap_port.get(), 23456);
         assert_eq!(
             calls[0].1,
             json!(["file:///workspace/module%20with%20spaces/src/ExampleTest.java"])
@@ -355,10 +357,14 @@ mod tests {
                 items[0]["children"].as_array_mut().unwrap().push(duplicate);
             }
             let error = target(Some(if ambiguous { "selected" } else { "missing" }))
-                .resolve(None, |command, _| {
-                    assert_eq!(command, "vscode.java.test.findTestTypesAndMethods");
-                    Ok(items.clone())
-                })
+                .resolve(
+                    None,
+                    || panic!("Relay started before successful discovery and build"),
+                    |command, _| {
+                        assert_eq!(command, "vscode.java.test.findTestTypesAndMethods");
+                        Ok(items.clone())
+                    },
+                )
                 .unwrap_err();
 
             assert!(error.contains(if ambiguous {
@@ -380,7 +386,7 @@ mod tests {
             "projectName": "module-a", "testLevel": 5, "testKind": 1
         }));
         target
-            .resolve(None, |command, params| {
+            .resolve(None, start_relay, |command, params| {
                 Ok(match command {
                     "vscode.java.test.findTestTypesAndMethods" => items.clone(),
                     "vscode.java.test.junit.argument" => {
@@ -393,7 +399,6 @@ mod tests {
                         arguments()
                     }
                     "vscode.java.buildWorkspace" => json!(1),
-                    "zed/javaTestRunner/start" => json!(12345),
                     _ => panic!("Unexpected command"),
                 })
             })
@@ -419,7 +424,7 @@ mod tests {
         selected.class_name = "CollisionTest".into();
         selected.package_name = Some("example".into());
         selected
-            .resolve(None, |command, params| {
+            .resolve(None, start_relay, |command, params| {
                 Ok(match command {
                     "vscode.java.test.findTestTypesAndMethods" => items.clone(),
                     "vscode.java.test.junit.argument" => {
@@ -429,7 +434,6 @@ mod tests {
                         arguments()
                     }
                     "vscode.java.buildWorkspace" => json!(1),
-                    "zed/javaTestRunner/start" => json!(12345),
                     _ => panic!("Unexpected command"),
                 })
             })
@@ -437,16 +441,43 @@ mod tests {
     }
 
     #[test]
+    fn missing_junit_port_value_fails_before_starting_the_relay() {
+        let error = target(None)
+            .resolve(
+                None,
+                || panic!("Unexpected relay start"),
+                |command, _| {
+                    Ok(match command {
+                        "vscode.java.test.findTestTypesAndMethods" => discovery("0"),
+                        "vscode.java.test.junit.argument" => {
+                            let mut args = arguments();
+                            args["body"]["programArguments"] = json!(["-port"]);
+                            args
+                        }
+                        "vscode.java.buildWorkspace" => json!(1),
+                        _ => panic!("Unexpected command: {command}"),
+                    })
+                },
+            )
+            .unwrap_err();
+        assert!(error.contains("-port without a value"));
+    }
+
+    #[test]
     fn failed_build_never_opens_a_runner_socket() {
         let error = target(None)
-            .resolve(None, |command, _| {
-                Ok(match command {
-                    "vscode.java.test.findTestTypesAndMethods" => discovery("0"),
-                    "vscode.java.test.junit.argument" => arguments(),
-                    "vscode.java.buildWorkspace" => json!(2),
-                    _ => panic!("Runner must not be started after a failed build"),
-                })
-            })
+            .resolve(
+                None,
+                || panic!("Relay started before successful discovery and build"),
+                |command, _| {
+                    Ok(match command {
+                        "vscode.java.test.findTestTypesAndMethods" => discovery("0"),
+                        "vscode.java.test.junit.argument" => arguments(),
+                        "vscode.java.buildWorkspace" => json!(2),
+                        _ => panic!("Runner must not be started after a failed build"),
+                    })
+                },
+            )
             .unwrap_err();
 
         assert!(error.contains("build did not succeed"));
@@ -454,18 +485,18 @@ mod tests {
 
     #[test]
     fn testng_uses_its_runner_and_only_the_selected_method() {
-        let launch = target(Some("selected"))
-            .resolve(Some("testng-runner.jar"), |command, _| {
+        let (launch, ports) = target(Some("selected"))
+            .resolve(Some("testng-runner.jar"), start_relay, |command, _| {
                 Ok(match command {
                     "vscode.java.test.findTestTypesAndMethods" => discovery("2"),
                     "vscode.java.test.junit.argument" => arguments(),
                     "vscode.java.buildWorkspace" => json!(1),
-                    "zed/javaTestRunner/start" => json!(12345),
                     _ => panic!("Unexpected command"),
                 })
             })
             .unwrap();
 
+        assert_eq!(ports.dap_port.get(), 23456);
         assert_eq!(
             launch.main_class.as_deref(),
             Some("com.microsoft.java.test.runner.Launcher")
