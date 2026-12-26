@@ -1,16 +1,14 @@
 use std::{
-    collections::HashMap,
-    fs,
+    collections::{HashMap, HashSet},
+    num::NonZeroU16,
     path::{Path, PathBuf},
 };
 
+use proxy_common::contract::{JavaServer, START_TEST_RELAY, StartTestRelay};
 use serde::{Deserialize, Serialize};
 use zed_extension_api::{
-    self as zed, DownloadedFileType, LanguageServerId, LanguageServerInstallationStatus,
-    TcpArgumentsTemplate, Worktree, download_file,
-    http_client::{HttpMethod, HttpRequest, fetch},
+    self as zed, LanguageServerId, TcpArgumentsTemplate, Worktree,
     serde_json::{self, Value, json},
-    set_language_server_installation_status,
 };
 
 use crate::{
@@ -19,9 +17,8 @@ use crate::{
     lsp,
     test_debugger::TestTarget,
     util::{
-        ArgsStringOrList, create_path_if_not_exists, get_curr_dir, path_to_file_uri,
-        path_to_string, record_successful_update_check, should_use_local_or_download,
-        update_check_path,
+        ArgsStringOrList, download_jar, get_curr_dir, is_jar, newest_entry, path_to_file_uri,
+        should_use_local_or_download,
     },
 };
 
@@ -54,6 +51,8 @@ struct JavaDebugLaunchConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     stop_on_entry: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    step_filters: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     no_debug: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     console: Option<String>,
@@ -73,6 +72,37 @@ struct MainMethod {
 }
 
 impl JavaDebugLaunchConfig {
+    fn resolve_paths(
+        &mut self,
+        resolve: impl FnOnce(Option<String>) -> zed::Result<lsp::ResolvedClassPath>,
+    ) -> zed::Result<()> {
+        let mut classes = self
+            .class_paths
+            .take()
+            .unwrap_or_else(|| vec![AUTO_SCOPE.to_owned()]);
+        let auto_classes = classes.iter().any(|path| SCOPES.contains(&path.as_str()));
+        if auto_classes || self.module_paths.is_none() {
+            let scope = if classes.iter().any(|path| path == TEST_SCOPE) {
+                Some("test".to_owned())
+            } else if classes.iter().any(|path| path == RUNTIME_SCOPE)
+                && !classes.iter().any(|path| path == AUTO_SCOPE)
+            {
+                Some("runtime".to_owned())
+            } else {
+                None
+            };
+            let paths = resolve(scope)?;
+            self.module_paths.get_or_insert(paths.module_paths);
+            if auto_classes {
+                classes.extend(paths.class_paths);
+            }
+        }
+        let mut seen = HashSet::new();
+        classes.retain(|path| !SCOPES.contains(&path.as_str()) && seen.insert(path.clone()));
+        self.class_paths = Some(classes);
+        Ok(())
+    }
+
     fn prepare_main_file(
         &mut self,
         mut execute_command: impl FnMut(&str, Value) -> zed::Result<Value>,
@@ -80,6 +110,13 @@ impl JavaDebugLaunchConfig {
         let Some(main_file) = &self.main_file else {
             return Ok(false);
         };
+
+        // The gutter's package or class capture can be empty (e.g. ".Main" or ".").
+        let class_hint = self
+            .main_class
+            .as_deref()
+            .map(|name| name.trim_start_matches('.'))
+            .filter(|name| !name.is_empty() && !name.ends_with('.'));
 
         let response = execute_command(
             "vscode.java.resolveMainMethod",
@@ -89,10 +126,10 @@ impl JavaDebugLaunchConfig {
         let entries: Vec<MainMethod> = serde_json::from_value(response)
             .map_err(|err| format!("Invalid main method response for {main_file}: {err}"))?;
         let mut entries = entries.into_iter().filter(|entry| {
-            self.main_class.as_ref().is_none_or(|main_class| {
-                main_class == &entry.main_class
+            class_hint.is_none_or(|main_class| {
+                main_class == entry.main_class
                     || (!main_class.contains('.')
-                        && entry.main_class.rsplit('.').next() == Some(main_class.as_str()))
+                        && entry.main_class.rsplit('.').next() == Some(main_class))
             }) && self
                 .project_name
                 .as_ref()
@@ -136,260 +173,104 @@ const BUILD_SUCCEEDED: u64 = 1;
 
 const DEBUGGER_INSTALL_PATH: &str = "debugger";
 
-const JAVA_DEBUG_PLUGIN_FORK_URL: &str = "https://github.com/zed-industries/java-debug/releases/download/0.53.2/com.microsoft.java.debug.plugin-0.53.2.jar";
+/// The zed-industries fork of java-debug the extension is built against.
+const DEBUGGER_VERSION: &str = "0.53.2";
+const DEBUGGER_ARTIFACT: &str = "com.microsoft.java.debug.plugin";
 
-const MAVEN_METADATA_URL: &str = "https://repo1.maven.org/maven2/com/microsoft/java/com.microsoft.java.debug.plugin/maven-metadata.xml";
-
-fn find_latest_local_debugger() -> Option<PathBuf> {
-    let prefix = get_curr_dir().ok()?.join(DEBUGGER_INSTALL_PATH);
-    fs::read_dir(&prefix)
-        .map(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .map(|entry| entry.path())
-                .filter(|path| {
-                    path.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("jar")
-                })
-                .filter_map(|path| {
-                    let created_time = fs::metadata(&path).and_then(|meta| meta.created()).ok()?;
-                    Some((path, created_time))
-                })
-                .max_by_key(|&(_, time)| time)
-                .map(|(path, _)| path)
-        })
-        .ok()
-        .flatten()
+/// Connection to a debug adapter listening on `port` on the local machine.
+pub fn localhost_port(port: u16) -> TcpArgumentsTemplate {
+    TcpArgumentsTemplate {
+        host: None,
+        port: Some(port),
+        timeout: None,
+    }
 }
 
-pub struct Debugger {
-    plugin_path: Option<PathBuf>,
-}
+pub struct Debugger;
 
 impl Debugger {
-    pub fn new() -> Debugger {
-        Debugger { plugin_path: None }
-    }
-
     fn get_or_download_fork(
-        &mut self,
-        _language_server_id: &LanguageServerId,
-    ) -> zed::Result<PathBuf> {
-        let prefix = get_curr_dir()
-            .map_err(|err| format!("Failed to get extension directory for debugger: {err}"))?
-            .join(DEBUGGER_INSTALL_PATH);
-        let artifact = "com.microsoft.java.debug.plugin";
-        let latest_version = "0.53.2";
-        let jar_name = format!("{artifact}-{latest_version}.jar");
-        let jar_path = prefix.join(&jar_name);
-
-        if let Some(path) = &self.plugin_path
-            && fs::metadata(path).is_ok_and(|stat| stat.is_file())
-            && path.ends_with(jar_name)
-        {
-            return Ok(path.clone());
-        }
-
-        if fs::metadata(&jar_path).is_ok_and(|stat| stat.is_file()) {
-            self.plugin_path = Some(jar_path.clone());
-            return Ok(jar_path);
-        }
-
-        create_path_if_not_exists(&prefix)
-            .map_err(|err| format!("Failed to create debugger directory '{prefix:?}': {err}"))?;
-
-        download_file(
-            JAVA_DEBUG_PLUGIN_FORK_URL,
-            &path_to_string(jar_path.clone())
-                .map_err(|err| format!("Invalid debugger jar path {jar_path:?}: {err}"))?,
-            DownloadedFileType::Uncompressed,
-        )
-        .map_err(|err| {
-            format!("Failed to download java-debug fork from {JAVA_DEBUG_PLUGIN_FORK_URL}: {err}")
-        })?;
-
-        let _ = record_successful_update_check(
-            &update_check_path(DEBUGGER_INSTALL_PATH),
-            latest_version,
-        );
-
-        self.plugin_path = Some(jar_path.clone());
-        Ok(jar_path)
-    }
-
-    #[allow(unused)]
-    fn get_or_download_latest_official(
         &mut self,
         language_server_id: &LanguageServerId,
     ) -> zed::Result<PathBuf> {
+        let jar_name = format!("{DEBUGGER_ARTIFACT}-{DEBUGGER_VERSION}.jar");
         let prefix = get_curr_dir()
             .map_err(|err| format!("Failed to get extension directory for debugger: {err}"))?
             .join(DEBUGGER_INSTALL_PATH);
-
-        if let Some(path) = &self.plugin_path
-            && fs::metadata(path).is_ok_and(|stat| stat.is_file())
-        {
-            return Ok(path.clone());
-        }
-
-        set_language_server_installation_status(
+        let downloaded = !prefix.join(&jar_name).is_file();
+        let jar_path = download_jar(
             language_server_id,
-            &LanguageServerInstallationStatus::CheckingForUpdate,
-        );
-
-        let res = fetch(
-            &HttpRequest::builder()
-                .method(HttpMethod::Get)
-                .url(MAVEN_METADATA_URL)
-                .build()?,
-        );
-
-        // Maven loves to be down, trying to resolve it gracefully
-        if let Err(err) = &res {
-            if !fs::metadata(&prefix).is_ok_and(|stat| stat.is_dir()) {
-                return Err(err.to_owned());
-            }
-
-            println!("Could not fetch debugger: {err}\nFalling back to local version.");
-
-            let exists = fs::read_dir(&prefix)
-                .ok()
-                .and_then(|dir| dir.last().map(|v| v.ok()))
-                .flatten();
-
-            if let Some(file) = exists {
-                if !file.metadata().is_ok_and(|stat| stat.is_file()) {
-                    return Err(err.to_owned());
-                }
-
-                if !file
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| name.ends_with(".jar"))
-                {
-                    return Err(err.to_owned());
-                }
-
-                let jar_path = prefix.join(file.file_name());
-                self.plugin_path = Some(jar_path.clone());
-
-                return Ok(jar_path);
-            }
+            &prefix,
+            &jar_name,
+            &format!(
+                "https://github.com/zed-industries/java-debug/releases/download/{DEBUGGER_VERSION}/{jar_name}"
+            ),
+        )?;
+        if downloaded {
+            self.record_update_check(DEBUGGER_VERSION);
         }
 
-        let xml = String::from_utf8(res?.body).map_err(|err| {
-            format!("Failed to get string from Maven metadata response body: {err}")
-        })?;
-
-        let start_tag = "<latest>";
-        let end_tag = "</latest>";
-
-        let latest_version = xml
-            .split_once(start_tag)
-            .and_then(|(_, rest)| rest.split_once(end_tag))
-            .map(|(content, _)| content.trim())
-            .ok_or(format!(
-                "Failed to parse maven-metadata.xml response: {xml}"
-            ))?;
-
-        let artifact = "com.microsoft.java.debug.plugin";
-
-        let jar_name = format!("{artifact}-{latest_version}.jar");
-        let jar_path = prefix.join(&jar_name);
-
-        if !fs::metadata(&jar_path).is_ok_and(|stat| stat.is_file()) {
-            if let Err(err) = fs::remove_dir_all(&prefix) {
-                println!("failed to remove directory entry: {err}");
-            }
-
-            set_language_server_installation_status(
-                language_server_id,
-                &LanguageServerInstallationStatus::Downloading,
-            );
-            create_path_if_not_exists(&prefix)?;
-
-            let url = format!(
-                "https://repo1.maven.org/maven2/com/microsoft/java/{artifact}/{latest_version}/{jar_name}"
-            );
-
-            download_file(
-                url.as_str(),
-                &path_to_string(&jar_path)?,
-                DownloadedFileType::Uncompressed,
-            )
-            .map_err(|err| format!("Failed to download {url}: {err}"))?;
-
-            let _ = record_successful_update_check(
-                &update_check_path(DEBUGGER_INSTALL_PATH),
-                latest_version,
-            );
-        }
-
-        self.plugin_path = Some(jar_path.clone());
         Ok(jar_path)
     }
 
-    pub fn start_session(&self, workspace: &str) -> zed::Result<TcpArgumentsTemplate> {
-        let port = lsp::request::<u16>(
+    fn start_session(&self, workspace: &str) -> zed::Result<NonZeroU16> {
+        lsp::execute_command(
+            JavaServer::Jdtls,
             workspace,
-            "workspace/executeCommand",
-            json!({ "command": "vscode.java.startDebugSession" }),
+            "vscode.java.startDebugSession",
+            None,
         )
-        .map_err(|err| format!("Failed to start debug session via LSP: {err}"))?;
-
-        Ok(TcpArgumentsTemplate {
-            host: None,
-            port: Some(port),
-            timeout: None,
-        })
+        .map_err(|err| format!("Failed to start debug session via LSP: {err}"))
     }
 
     pub fn inject_config(
         &self,
         worktree: &Worktree,
-        config_string: String,
+        mut config: Value,
         language_server_id: Option<&LanguageServerId>,
         test_bundle_host: Option<&Path>,
     ) -> zed::Result<(String, TcpArgumentsTemplate)> {
         let workspace_folder = worktree.root_path();
-        let config: Value = serde_json::from_str(&config_string)
-            .map_err(|err| format!("Failed to parse debug config: {err}"))?;
-
         if config
             .get("request")
             .and_then(Value::as_str)
             .is_some_and(|req| req != "launch")
         {
-            return Ok((config_string, self.start_session(&workspace_folder)?));
+            if config.get("port").is_some() && config.get("hostName").is_none() {
+                config["hostName"] = json!("localhost");
+            }
+            return Ok((
+                config.to_string(),
+                localhost_port(self.start_session(&workspace_folder)?.get()),
+            ));
         }
 
         let mut config = serde_json::from_value::<JavaDebugLaunchConfig>(config)
             .map_err(|err| format!("Failed to parse Java debug config: {err}"))?;
 
-        let mut connection = None;
-
-        let test_launch = if let Some(target) = &config.test_target {
+        let test_dap_port = if let Some(target) = &config.test_target {
             let language_server_id = language_server_id.ok_or("JDTLS is not initialized")?;
             let runner =
                 crate::test_support::prepare(language_server_id, worktree, test_bundle_host)?;
-            let launch = target.resolve(Some(&runner), |command, arguments| {
-                if command == "zed/javaTestRunner/start" {
-                    let mut template = self.start_session(&workspace_folder)?;
-                    let ports = lsp::request::<TestSessionPorts>(
-                        &workspace_folder,
-                        command,
-                        json!({ "adapterPort": template.port }),
-                    )?;
-                    template.port = Some(ports.dap_port);
-                    connection = Some(template);
-                    Ok(json!(ports.result_port))
-                } else {
+            let (launch, ports) = target.resolve(
+                Some(&runner),
+                || {
+                    let adapter_port = self.start_session(&workspace_folder)?;
                     lsp::request(
                         &workspace_folder,
-                        "workspace/executeCommand",
-                        json!({ "command": command, "arguments": arguments }),
+                        START_TEST_RELAY,
+                        json!(StartTestRelay { adapter_port }),
                     )
-                }
-            })?;
+                },
+                |command, arguments| {
+                    lsp::execute_command(
+                        JavaServer::Jdtls,
+                        &workspace_folder,
+                        command,
+                        Some(arguments),
+                    )
+                },
+            )?;
             config.main_class = Some(
                 launch
                     .main_class
@@ -411,16 +292,17 @@ impl Debugger {
             )?);
             config.vm_args = Some(test_arguments(launch.vm_arguments, config.vm_args.take())?);
             config.console = Some("internalConsole".into());
-            true
+            Some(ports.dap_port)
         } else {
-            false
+            None
         };
-        let file_launch = test_launch
+        let file_launch = test_dap_port.is_some()
             || config.prepare_main_file(|command, arguments| {
-                lsp::request(
+                lsp::execute_command(
+                    JavaServer::Jdtls,
                     &workspace_folder,
-                    "workspace/executeCommand",
-                    json!({ "command": command, "arguments": arguments }),
+                    command,
+                    Some(arguments),
                 )
             })?;
 
@@ -457,7 +339,7 @@ impl Debugger {
             }
 
             match entries.first() {
-                None => (config.main_class, config.project_name),
+                None => (config.main_class.take(), config.project_name.take()),
                 Some(entry) => (
                     Some(entry.main_class.to_owned()),
                     Some(entry.project_name.to_owned()),
@@ -465,40 +347,13 @@ impl Debugger {
             }
         };
 
-        let mut classpaths = config.class_paths.unwrap_or(vec![AUTO_SCOPE.to_string()]);
-
-        if classpaths
-            .iter()
-            .any(|class| SCOPES.contains(&class.as_str()))
-        {
-            // https://github.com/microsoft/vscode-java-debug/blob/main/src/configurationProvider.ts#L518
-            let scope = {
-                if classpaths.iter().any(|class| class == TEST_SCOPE) {
-                    Some("test".to_string())
-                } else if classpaths.iter().any(|class| class == AUTO_SCOPE) {
-                    None
-                } else if classpaths.iter().any(|class| class == RUNTIME_SCOPE) {
-                    Some("runtime".to_string())
-                } else {
-                    None
-                }
-            };
-
-            let arguments = vec![main_class.clone(), project_name.clone(), scope.clone()];
-
-            let result = lsp::resolve_class_path(&workspace_folder, arguments)
-                .map_err(|err| format!("Failed to resolve classpath: {err}"))?;
-
-            for resolved in result {
-                classpaths.extend(resolved);
-            }
-        }
-
-        classpaths.retain(|class| !SCOPES.contains(&class.as_str()));
-        let mut seen = std::collections::HashSet::new();
-        classpaths.retain(|path| seen.insert(path.clone()));
-
-        config.class_paths = Some(classpaths);
+        config.resolve_paths(|scope| {
+            lsp::resolve_class_path(
+                &workspace_folder,
+                vec![main_class.clone(), project_name.clone(), scope],
+            )
+            .map_err(|err| format!("Failed to resolve Java launch paths: {err}"))
+        })?;
 
         config.main_class = main_class;
         config.project_name = project_name;
@@ -509,62 +364,27 @@ impl Debugger {
             .map_err(|err| format!("Failed to stringify debug config: {err}"))?
             .replace("${workspaceFolder}", &workspace_folder);
 
-        let connection = match connection {
-            Some(connection) => connection,
+        let port = match test_dap_port {
+            Some(port) => port,
             None => self.start_session(&workspace_folder)?,
         };
-        Ok((config, connection))
+        Ok((config, localhost_port(port.get())))
     }
 
-    pub fn plugin_path(&self) -> Option<&PathBuf> {
-        self.plugin_path.as_ref()
-    }
-
-    pub fn inject_plugin_into_options(
-        &self,
-        initialization_options: Option<Value>,
-    ) -> zed::Result<Value> {
-        let canonical_path = Value::String(
-            self.plugin_path
-                .as_ref()
-                .ok_or("Debugger plugin path not set")?
-                .to_string_lossy()
-                .to_string(),
-        );
-
-        match initialization_options {
-            None => Ok(json!({
-                "bundles": [canonical_path]
-            })),
-            Some(options) => {
-                let mut options = options.clone();
-
-                let mut bundles = options
-                    .get_mut("bundles")
-                    .unwrap_or(&mut Value::Array(vec![]))
-                    .take();
-
-                let bundles_vec = bundles
-                    .as_array_mut()
-                    .ok_or("Invalid initialization_options format")?;
-
-                if !bundles_vec.contains(&canonical_path) {
-                    bundles_vec.push(canonical_path);
-                }
-
-                options["bundles"] = bundles;
-
-                Ok(options)
-            }
+    pub fn inject_plugin_into_options(plugin: &Path, options: &mut Value) -> zed::Result<()> {
+        let bundles = options
+            .as_object_mut()
+            .ok_or("Invalid initialization_options format")?
+            .entry("bundles")
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .ok_or("Invalid initialization_options format")?;
+        let path = Value::String(plugin.to_string_lossy().into_owned());
+        if !bundles.contains(&path) {
+            bundles.push(path);
         }
+        Ok(())
     }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct TestSessionPorts {
-    dap_port: u16,
-    result_port: u16,
 }
 
 fn merge_test_paths(configured: Option<Vec<String>>, required: Vec<String>) -> Vec<String> {
@@ -600,17 +420,10 @@ fn test_arguments(
 
 impl Downloadable for Debugger {
     const INSTALL_PATH: &'static str = DEBUGGER_INSTALL_PATH;
+    const PINNED_VERSION: Option<&'static str> = Some(DEBUGGER_VERSION);
 
     fn find_local(&self) -> Option<PathBuf> {
-        find_latest_local_debugger()
-    }
-
-    fn loaded(&self) -> bool {
-        self.plugin_path.is_some()
-    }
-
-    fn fetch_latest_version(&self, _worktree: &Worktree) -> zed::Result<String> {
-        Ok("0.53.2".to_string())
+        newest_entry(&get_curr_dir().ok()?.join(DEBUGGER_INSTALL_PATH), is_jar)
     }
 
     fn download(
@@ -629,9 +442,7 @@ impl Downloadable for Debugger {
         worktree: &Worktree,
     ) -> zed::Result<PathBuf> {
         if let Some(jar_path) = self.user_configured_path(configuration, worktree) {
-            let path = PathBuf::from(jar_path);
-            self.plugin_path = Some(path.clone());
-            return Ok(path);
+            return Ok(PathBuf::from(jar_path));
         }
 
         if let Some(path) = should_use_local_or_download(
@@ -642,7 +453,6 @@ impl Downloadable for Debugger {
         )
         .map_err(|err| format!("Failed to resolve debugger installation: {err}"))?
         {
-            self.plugin_path = Some(path.clone());
             return Ok(path);
         }
 
@@ -740,6 +550,23 @@ mod tests {
         assert_eq!(config["env"], json!({ "APP_MODE": "development" }));
         assert_eq!(config["args"], "hello");
         assert!(config.get("mainFile").is_none());
+    }
+
+    #[test]
+    fn jdtls_resolves_main_gutter_hints_with_an_empty_capture() {
+        for (hint, expected) in [
+            (".Main", "Main"),
+            (".", "Hello"),
+            ("example.", "example.Hello"),
+        ] {
+            let (config, result, _) = prepare_file_launch(
+                json!({"request":"launch", "mainFile":"/p/Hello.java", "mainClass":hint}),
+                json!([{"mainClass": expected}]),
+                json!(1),
+            );
+            assert!(result.unwrap());
+            assert_eq!(config.main_class.as_deref(), Some(expected));
+        }
     }
 
     #[test]
@@ -976,13 +803,61 @@ mod tests {
         }
     }
 
-    fn injected_bundle(plugin_path: PathBuf) -> String {
-        let debugger = Debugger {
-            plugin_path: Some(plugin_path),
-        };
-        debugger
-            .inject_plugin_into_options(None)
+    #[test]
+    fn resolved_module_paths_and_class_paths_stay_separate() {
+        let paths = || {
+            serde_json::from_value::<lsp::ResolvedClassPath>(json!([
+                ["module.jar"],
+                ["classes.jar"]
+            ]))
             .unwrap()
+        };
+        let mut config: JavaDebugLaunchConfig = serde_json::from_value(json!({
+            "request":"launch", "classPaths":["extra.jar", "$Test"]
+        }))
+        .unwrap();
+        config
+            .resolve_paths(|scope| {
+                assert_eq!(scope.as_deref(), Some("test"));
+                Ok(paths())
+            })
+            .unwrap();
+        assert_eq!(config.class_paths.unwrap(), ["extra.jar", "classes.jar"]);
+        assert_eq!(config.module_paths.unwrap(), ["module.jar"]);
+        let mut config: JavaDebugLaunchConfig = serde_json::from_value(json!({
+            "request":"launch", "modulePaths":["explicit-module.jar"]
+        }))
+        .unwrap();
+        config.resolve_paths(|_| Ok(paths())).unwrap();
+        assert_eq!(
+            config.module_paths.as_deref().unwrap(),
+            ["explicit-module.jar"]
+        );
+        assert_eq!(config.class_paths.as_deref().unwrap(), ["classes.jar"]);
+        config
+            .resolve_paths(|_| panic!("both paths are explicit"))
+            .unwrap();
+    }
+
+    #[test]
+    fn resolves_only_missing_module_path_for_an_explicit_classpath() {
+        let mut config: JavaDebugLaunchConfig = serde_json::from_value(json!({
+            "request":"launch", "classPaths":["mine.jar"]
+        }))
+        .unwrap();
+        config
+            .resolve_paths(|_| {
+                Ok(serde_json::from_value(json!([["module.jar"], ["other.jar"]])).unwrap())
+            })
+            .unwrap();
+        assert_eq!(config.class_paths.unwrap(), ["mine.jar"]);
+        assert_eq!(config.module_paths.unwrap(), ["module.jar"]);
+    }
+
+    fn injected_bundle(plugin_path: PathBuf) -> String {
+        let mut options = json!({});
+        Debugger::inject_plugin_into_options(&plugin_path, &mut options).unwrap();
+        options
             .pointer("/bundles/0")
             .and_then(Value::as_str)
             .unwrap()

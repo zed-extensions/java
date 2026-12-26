@@ -5,7 +5,7 @@ on:
     types: [published]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -17,28 +17,26 @@ jobs:
         include:
           - target: aarch64-apple-darwin
             runner: macos-15
-            proxy_asset: java-lsp-proxy-darwin-aarch64.tar.gz
-            bridge_asset: gradle-lsp-bridge-darwin-aarch64.tar.gz
+            platform: darwin-aarch64
           - target: x86_64-apple-darwin
             runner: macos-15-intel
-            proxy_asset: java-lsp-proxy-darwin-x86_64.tar.gz
-            bridge_asset: gradle-lsp-bridge-darwin-x86_64.tar.gz
+            platform: darwin-x86_64
           - target: x86_64-unknown-linux-musl
             runner: ubuntu-22.04
-            proxy_asset: java-lsp-proxy-linux-x86_64.tar.gz
-            bridge_asset: gradle-lsp-bridge-linux-x86_64.tar.gz
+            platform: linux-x86_64
           - target: aarch64-unknown-linux-musl
             runner: ubuntu-22.04-arm
-            proxy_asset: java-lsp-proxy-linux-aarch64.tar.gz
-            bridge_asset: gradle-lsp-bridge-linux-aarch64.tar.gz
+            platform: linux-aarch64
           - target: x86_64-pc-windows-msvc
             runner: windows-latest
-            proxy_asset: java-lsp-proxy-windows-x86_64.zip
-            bridge_asset: gradle-lsp-bridge-windows-x86_64.zip
+            platform: windows-x86_64
           - target: aarch64-pc-windows-msvc
             runner: windows-11-arm
-            proxy_asset: java-lsp-proxy-windows-aarch64.zip
-            bridge_asset: gradle-lsp-bridge-windows-aarch64.zip
+            platform: windows-aarch64
+
+    env:
+      RELEASE_DIR: target/${{ matrix.target }}/release
+      PLATFORM: ${{ matrix.platform }}
 
     steps:
       - name: Checkout
@@ -49,49 +47,51 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      # Build both native binaries from the workspace root. Selecting the two
-      # packages explicitly keeps the WASM extension crate (`zed_java`, a
-      # cdylib) out of the native target build. The Gradle bridge implements
-      # vscode-gradle 3.18's JSON-RPC transport over platform-local IPC.
-      - name: Build binaries
-        run: cargo build --locked --release --target ${{ matrix.target }} -p java-lsp-proxy -p gradle-lsp-bridge
-        shell: bash
+      - name: Build release binaries
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+          # The Apple linker signs arm64 by default. Also sign Intel releases at link time.
+          CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS: -C link-arg=-Wl,-adhoc_codesign
+        run: cargo build --locked --release --target ${{ matrix.target }} -p jdtls-proxy -p intellij-proxy -p gradle-lsp-bridge
 
       - name: Package binaries (Unix)
         if: runner.os != 'Windows'
+        shell: bash
         run: |
-          tar -czf ${{ matrix.proxy_asset }} \
-            -C target/${{ matrix.target }}/release \
-            java-lsp-proxy
-          tar -czf ${{ matrix.bridge_asset }} \
-            -C target/${{ matrix.target }}/release \
-            gradle-lsp-bridge
+          mkdir assets
+          for binary in jdtls-proxy intellij-proxy gradle-lsp-bridge; do
+            tar -czf "assets/$binary-$PLATFORM.tar.gz" -C "$RELEASE_DIR" "$binary"
+          done
 
       - name: Package binaries (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          Compress-Archive -Path target/${{ matrix.target }}/release/java-lsp-proxy.exe -DestinationPath ${{ matrix.proxy_asset }}
-          Compress-Archive -Path target/${{ matrix.target }}/release/gradle-lsp-bridge.exe -DestinationPath ${{ matrix.bridge_asset }}
+          New-Item -ItemType Directory -Path assets
+          foreach ($binary in 'jdtls-proxy', 'intellij-proxy', 'gradle-lsp-bridge') {
+            Compress-Archive "$env:RELEASE_DIR/$binary.exe" "assets/$binary-$env:PLATFORM.zip"
+          }
 
-      - name: Upload artifacts
+      - name: Upload release archives
         uses: actions/upload-artifact@v7
         with:
           name: binaries-${{ matrix.target }}
-          path: |
-            ${{ matrix.proxy_asset }}
-            ${{ matrix.bridge_asset }}
+          path: assets/
+          if-no-files-found: error
           retention-days: 1
 
   release:
     name: Create Release
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - name: Download all artifacts
+      - name: Download release archives
         uses: actions/download-artifact@v8
         with:
           path: artifacts
+          pattern: binaries-*
           merge-multiple: true
 
       - name: Upload release assets

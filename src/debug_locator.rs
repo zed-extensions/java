@@ -40,6 +40,7 @@ impl JavaRunnable {
                 let mut target = json!({
                     "file": "$ZED_FILE",
                     "className": "$ZED_CUSTOM_java_class_name",
+                    "row": "$ZED_ROW",
                     "outerClass": "${ZED_CUSTOM_java_outer_class_name:}",
                     "packageName": "${ZED_CUSTOM_java_package_name:}",
                 });
@@ -166,7 +167,7 @@ mod tests {
             json!({
                 "request": "launch",
                 "mainFile": "$ZED_FILE",
-                "mainClass": "$ZED_CUSTOM_java_class_name",
+                "mainClass": "${ZED_CUSTOM_java_package_name:}.${ZED_CUSTOM_java_class_name:}",
             })
         );
     }
@@ -211,21 +212,20 @@ mod tests {
             let mut task = main_task();
             task.env = vec![(RUNNABLE_ENV.into(), runnable.into())];
 
-            {
-                let scenario = create_scenario(task.clone(), "Debug test".into(), "Java").unwrap();
-                let config: Value = from_str(&scenario.config).unwrap();
-                assert_eq!(config["testTarget"]["file"], "$ZED_FILE");
-                assert_eq!(
-                    config["testTarget"]["className"],
-                    "$ZED_CUSTOM_java_class_name"
-                );
-                assert!(config.get("mainFile").is_none());
-                assert!(config.get("path").is_none());
-                assert_eq!(
-                    config["testTarget"].get("method").is_some(),
-                    runnable == "test-method"
-                );
-            }
+            let scenario = create_scenario(task.clone(), "Debug test".into(), "Java").unwrap();
+            let config: Value = from_str(&scenario.config).unwrap();
+            assert_eq!(config["testTarget"]["file"], "$ZED_FILE");
+            assert_eq!(config["testTarget"]["row"], "$ZED_ROW");
+            assert_eq!(
+                config["testTarget"]["className"],
+                "$ZED_CUSTOM_java_class_name"
+            );
+            assert!(config.get("mainFile").is_none());
+            assert!(config.get("path").is_none());
+            assert_eq!(
+                config["testTarget"].get("method").is_some(),
+                runnable == "test-method"
+            );
             assert!(create_scenario(task, "Debug test".into(), "Metals").is_none());
         }
     }
@@ -242,7 +242,7 @@ mod tests {
 
     #[test]
     fn unsupported_adapters_do_not_receive_java_configuration() {
-        for adapter in ["IntelliJ", "Python", ""] {
+        for adapter in ["CodeLLDB", "Python", ""] {
             assert!(JavaRunnable::Main.debug_config(adapter).is_none());
             assert!(create_scenario(main_task(), "Run Main".into(), adapter).is_none());
         }

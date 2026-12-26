@@ -1,11 +1,5 @@
-use std::process::Command;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
-use std::thread;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::time::Duration;
-
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE},
     System::Diagnostics::ToolHelp::{
@@ -55,28 +49,15 @@ fn parent_pid() -> u32 {
     }
 }
 
-pub fn spawn_parent_monitor(alive: Arc<AtomicBool>, child_pid: u32) {
-    let ppid = parent_pid();
-
-    thread::spawn(move || {
-        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, ppid) };
-        if handle.is_null() {
-            return;
+pub fn monitor_parent() -> impl std::future::Future<Output = ()> {
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, parent_pid()) };
+    let parent = (!handle.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(handle) });
+    async move {
+        let Some(parent) = parent else {
+            return std::future::pending().await;
+        };
+        while unsafe { WaitForSingleObject(parent.as_raw_handle(), 0) } != 0 {
+            tokio::time::sleep(Duration::from_secs(5)).await;
         }
-
-        loop {
-            thread::sleep(Duration::from_secs(5));
-            if !alive.load(Ordering::Relaxed) {
-                break;
-            }
-            if unsafe { WaitForSingleObject(handle, 0) } == 0 {
-                alive.store(false, Ordering::Relaxed);
-                let _ = Command::new("taskkill")
-                    .args(["/pid", &child_pid.to_string(), "/T", "/F"])
-                    .spawn();
-                break;
-            }
-        }
-        unsafe { CloseHandle(handle) };
-    });
+    }
 }

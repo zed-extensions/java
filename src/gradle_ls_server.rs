@@ -1,31 +1,30 @@
-use std::{env, fs};
+use std::env;
 
 use zed_extension_api::{
     self as zed, CodeLabel, CodeLabelSpan, LanguageServerId, Os, Worktree, current_platform,
     lsp::{Completion, CompletionKind, Symbol, SymbolKind},
-    serde_json::{Value, json},
-    settings::LspSettings,
+    serde_json::Value,
 };
 
 use crate::{
-    config::get_java_home,
+    config::{get_gradle_bridge_path, get_java_home, lsp_initialization_options, lsp_settings},
     downloadable::Downloadable,
-    gradle_bridge::GradleBridge,
-    gradle_ls::GradleLs,
+    gradle_ls::{GradleLs, classpath_jars},
     language_server::LanguageServer,
+    native_binary::NativeBinary,
     util::{get_java_executable, path_to_string},
 };
 
 pub struct GradleLsServer {
     pub gradle_ls: GradleLs,
-    pub bridge: GradleBridge,
+    pub bridge: NativeBinary,
 }
 
 impl GradleLsServer {
     pub fn new() -> Self {
         Self {
-            gradle_ls: GradleLs::new(),
-            bridge: GradleBridge::new(),
+            gradle_ls: GradleLs,
+            bridge: NativeBinary::GRADLE_BRIDGE,
         }
     }
 }
@@ -38,9 +37,7 @@ impl LanguageServer for GradleLsServer {
         language_server_id: &LanguageServerId,
         worktree: &Worktree,
     ) -> zed::Result<zed::Command> {
-        let configuration = LspSettings::for_worktree(language_server_id.as_ref(), worktree)
-            .ok()
-            .and_then(|lsp_settings| lsp_settings.settings);
+        let configuration = lsp_settings(language_server_id, worktree);
 
         let current_dir =
             env::current_dir().map_err(|err| format!("Failed to get current directory: {err}"))?;
@@ -53,9 +50,10 @@ impl LanguageServer for GradleLsServer {
         let lib_path = current_dir.join(&gradle_ls_path).join("lib");
         let classpath = build_classpath(&lib_path)?;
 
+        let custom_bridge = get_gradle_bridge_path(&configuration, worktree);
         let bridge_path = self
             .bridge
-            .binary_path(&configuration, language_server_id, worktree)
+            .binary_path(custom_bridge, language_server_id)
             .map_err(|err| format!("Failed to get gradle-lsp-bridge binary path: {err}"))?;
 
         let java_executable = get_java_executable(&configuration, worktree, language_server_id)
@@ -90,12 +88,7 @@ impl LanguageServer for GradleLsServer {
         language_server_id: &LanguageServerId,
         worktree: &Worktree,
     ) -> zed::Result<Option<Value>> {
-        let options = LspSettings::for_worktree(language_server_id.as_ref(), worktree)
-            .map(|lsp_settings| lsp_settings.initialization_options)
-            .map_err(|err| format!("Failed to get LSP settings: {err}"))?
-            .unwrap_or_else(|| json!({}));
-
-        Ok(Some(options))
+        lsp_initialization_options(language_server_id, worktree).map(Some)
     }
 
     fn workspace_configuration(
@@ -103,11 +96,7 @@ impl LanguageServer for GradleLsServer {
         language_server_id: &LanguageServerId,
         worktree: &Worktree,
     ) -> zed::Result<Option<Value>> {
-        Ok(
-            LspSettings::for_worktree(language_server_id.as_ref(), worktree)
-                .ok()
-                .and_then(|lsp_settings| lsp_settings.settings),
-        )
+        Ok(lsp_settings(language_server_id, worktree))
     }
 
     /// Syntax-highlight Gradle build-script completions. The Microsoft Gradle LS
@@ -275,21 +264,9 @@ fn build_classpath(lib_path: &std::path::Path) -> zed::Result<String> {
         _ => ":",
     };
 
-    let entries: Vec<String> = fs::read_dir(lib_path)
-        .map_err(|err| format!("Failed to read lib directory {}: {err}", lib_path.display()))?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext == "jar")
-        })
-        .map(|path| path.to_string_lossy().to_string())
+    let entries: Vec<_> = classpath_jars(lib_path)?
+        .into_iter()
+        .map(|jar| jar.to_string_lossy().into_owned())
         .collect();
-
-    if entries.is_empty() {
-        return Err(format!("No JAR files found in {}", lib_path.display()));
-    }
-
     Ok(entries.join(separator))
 }

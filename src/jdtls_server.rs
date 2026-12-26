@@ -1,57 +1,80 @@
-use std::{
-    collections::HashMap,
-    env,
-    path::{Path, PathBuf},
-};
+use std::{collections::HashMap, env, path::PathBuf};
 
+use proxy_common::contract;
 use zed_extension_api::{
     self as zed, CodeLabel, CodeLabelSpan, LanguageServerId, Worktree,
     lsp::{Completion, CompletionKind, Symbol, SymbolKind},
     serde_json::{Value, json},
-    settings::LspSettings,
 };
 
 use crate::{
-    config::{get_java_home, get_jdtls_home, get_jdtls_launcher, is_lombok_enabled},
+    config::{get_java_home, is_lombok_enabled, jdtls_path_setting, lsp_initialization_options},
     debugger::Debugger,
     downloadable::Downloadable,
     jdk::Jdk,
     jdtls::{
         Jdtls, Lombok, append_jdtls_data_args, build_jdtls_launch_args,
         get_configured_jdtls_data_path, get_default_jdtls_data_path, get_jdtls_launcher_from_path,
+        jdtls_heap_args, jdtls_java_executable,
     },
     language_server::LanguageServer,
-    proxy::Proxy,
-    util::{path_to_file_uri, path_to_string},
+    native_binary::NativeBinary,
+    util::{path_to_file_uri, path_to_string, refuse_cache_worktree},
 };
 
 pub struct JdtlsServer {
     pub jdtls: Jdtls,
     pub lombok: Lombok,
-    pub proxy: Proxy,
+    pub proxy: NativeBinary,
     pub jdk: Jdk,
     pub debugger: Debugger,
-    pub cached_workspace: Option<String>,
     pub language_server_id: Option<LanguageServerId>,
-    test_bundle_hosts: HashMap<String, PathBuf>,
+    debug_workspaces: HashMap<String, WorktreeDebugger>,
+}
+
+pub struct WorktreeDebugger {
+    plugin: PathBuf,
+    pub test_bundle_host: Option<PathBuf>,
 }
 
 impl JdtlsServer {
     pub fn new() -> Self {
         Self {
-            jdtls: Jdtls::new(),
-            lombok: Lombok::new(),
-            proxy: Proxy::new(),
-            jdk: Jdk::new(),
-            debugger: Debugger::new(),
-            cached_workspace: None,
+            jdtls: Jdtls,
+            lombok: Lombok,
+            proxy: NativeBinary::JDTLS_PROXY,
+            jdk: Jdk,
+            debugger: Debugger,
             language_server_id: None,
-            test_bundle_hosts: HashMap::new(),
+            debug_workspaces: HashMap::new(),
         }
     }
 
-    pub fn test_bundle_host(&self, workspace: &str) -> Option<&Path> {
-        self.test_bundle_hosts.get(workspace).map(PathBuf::as_path)
+    pub fn worktree_debugger(&self, workspace: &str) -> Option<&WorktreeDebugger> {
+        self.debug_workspaces.get(workspace)
+    }
+
+    fn register_debugger(
+        &mut self,
+        workspace: String,
+        plugin: zed::Result<PathBuf>,
+        host: Option<PathBuf>,
+    ) {
+        match plugin {
+            Ok(plugin) => {
+                self.debug_workspaces.insert(
+                    workspace,
+                    WorktreeDebugger {
+                        plugin,
+                        test_bundle_host: host,
+                    },
+                );
+            }
+            Err(error) => {
+                self.debug_workspaces.remove(&workspace);
+                println!("Failed to resolve debugger for {workspace}: {error}");
+            }
+        }
     }
 }
 
@@ -63,11 +86,15 @@ impl LanguageServer for JdtlsServer {
         language_server_id: &LanguageServerId,
         worktree: &Worktree,
     ) -> zed::Result<zed::Command> {
+        // Its proxy keeps IntelliJ library sources from JDTLS anyway.
+        refuse_cache_worktree(worktree, &[contract::LIBRARY_SOURCES_DIR], "JDTLS")?;
+
         let current_dir =
             env::current_dir().map_err(|err| format!("Failed to get current directory: {err}"))?;
 
         let configuration = self.workspace_configuration(language_server_id, worktree)?;
         let configured_data_path = get_configured_jdtls_data_path(&configuration, worktree)
+            .and_then(|path| path.map(path_to_string).transpose())
             .map_err(|err| format!("Failed to determine JDTLS data path: {err}"))?;
 
         let mut env = Vec::new();
@@ -76,79 +103,74 @@ impl LanguageServer for JdtlsServer {
             env.push(("JAVA_HOME".to_string(), java_home));
         }
 
-        let proxy_path = self
-            .proxy
-            .binary_path(&configuration, language_server_id, worktree)
-            .map_err(|err| format!("Failed to get proxy binary path: {err}"))?;
-
-        let mut args = vec![
-            path_to_string(current_dir.clone())
-                .map_err(|err| format!("Failed to convert current directory to string: {err}"))?,
-        ];
-
-        let lombok_jvm_arg = if is_lombok_enabled(&configuration) {
-            let lombok_jar_path = self
-                .lombok
-                .get_or_download(language_server_id, &configuration, worktree)
-                .map_err(|err| format!("Failed to get Lombok jar path: {err}"))?;
-            let lombok_jar_path = path_to_string(lombok_jar_path)
-                .map_err(|err| format!("Failed to convert Lombok jar path to string: {err}"))?;
-
-            Some(format!("-javaagent:{lombok_jar_path}"))
+        let mut args = vec![path_to_string(current_dir)?];
+        let path_setting = |key| jdtls_path_setting(&configuration, worktree, key);
+        let custom_proxy = path_setting("lsp_proxy_path")?;
+        let lombok_enabled = is_lombok_enabled(&configuration);
+        let custom_lombok = if lombok_enabled {
+            path_setting("lombok_jar")?
         } else {
             None
         };
+        let lombok_arg = || -> zed::Result<Option<String>> {
+            if !lombok_enabled {
+                return Ok(None);
+            }
+            let path = match custom_lombok {
+                Some(path) => path,
+                None => path_to_string(
+                    self.lombok
+                        .get_or_download(language_server_id, &configuration, worktree)
+                        .map_err(|err| format!("Failed to get Lombok jar path: {err}"))?,
+                )?,
+            };
+            Ok(Some(format!("-javaagent:{path}")))
+        };
 
-        let configured_launcher = get_jdtls_launcher(&configuration, worktree)
-            .or_else(|| get_jdtls_launcher_from_path(worktree));
+        let configured_launcher =
+            path_setting("jdtls_launcher")?.or_else(|| get_jdtls_launcher_from_path(worktree));
         let test_bundle_host = if let Some(launcher) = configured_launcher {
+            let host = path_setting("jdtls_home")?.map(PathBuf::from);
             args.push(launcher);
-            if let Some(lombok_jvm_arg) = lombok_jvm_arg {
-                args.push(format!("--jvm-arg={lombok_jvm_arg}"));
+            if let Some(arg) = lombok_arg()? {
+                args.push(format!("--jvm-arg={arg}"));
             }
-            if let Some(data_path) = configured_data_path.as_deref() {
-                append_jdtls_data_args(&mut args, data_path)?;
+            if let Some(data_path) = configured_data_path {
+                append_jdtls_data_args(&mut args, data_path);
             }
-            get_jdtls_home(&configuration, worktree)?
+            host
         } else {
             let data_path = match configured_data_path {
                 Some(data_path) => data_path,
-                None => get_default_jdtls_data_path(worktree)
-                    .map_err(|err| format!("Failed to determine JDTLS data path: {err}"))?,
+                None => path_to_string(
+                    get_default_jdtls_data_path(worktree)
+                        .map_err(|err| format!("Failed to determine JDTLS data path: {err}"))?,
+                )?,
             };
+            let mut jvm_args = jdtls_heap_args(&configuration)?;
+            let java =
+                jdtls_java_executable(&configuration, worktree, language_server_id, &mut self.jdk)?;
+            jvm_args.extend(lombok_arg()?);
             let jdtls_path = self
                 .jdtls
                 .get_or_download(language_server_id, &configuration, worktree)
                 .map_err(|err| format!("Failed to get JDTLS binary path: {err}"))?;
             args.extend(
-                build_jdtls_launch_args(
-                    &jdtls_path,
-                    &data_path,
-                    &configuration,
-                    worktree,
-                    lombok_jvm_arg.into_iter().collect(),
-                    language_server_id,
-                    &mut self.jdk,
-                )
-                .map_err(|err| format!("Failed to build JDTLS launch arguments: {err}"))?,
+                build_jdtls_launch_args(&jdtls_path, data_path, java, jvm_args)
+                    .map_err(|err| format!("Failed to build JDTLS launch arguments: {err}"))?,
             );
             Some(jdtls_path)
         };
 
-        if let Err(err) =
-            self.debugger
-                .get_or_download(language_server_id, &configuration, worktree)
-        {
-            println!("Failed to download debugger: {err}");
-        };
+        let proxy_path = self
+            .proxy
+            .binary_path(custom_proxy, language_server_id)
+            .map_err(|err| format!("Failed to get proxy binary path: {err}"))?;
 
-        let workspace = worktree.root_path();
-        if let Some(host) = test_bundle_host {
-            self.test_bundle_hosts.insert(workspace.clone(), host);
-        } else {
-            self.test_bundle_hosts.remove(&workspace);
-        }
-        self.cached_workspace = Some(workspace);
+        let plugin = self
+            .debugger
+            .get_or_download(language_server_id, &configuration, worktree);
+        self.register_debugger(worktree.root_path(), plugin, test_bundle_host);
         self.language_server_id = Some(language_server_id.clone());
 
         Ok(zed::Command {
@@ -163,10 +185,7 @@ impl LanguageServer for JdtlsServer {
         language_server_id: &LanguageServerId,
         worktree: &Worktree,
     ) -> zed::Result<Option<Value>> {
-        let mut options = LspSettings::for_worktree(language_server_id.as_ref(), worktree)
-            .map(|lsp_settings| lsp_settings.initialization_options)
-            .map_err(|err| format!("Failed to get LSP settings for worktree: {err}"))?
-            .unwrap_or_else(|| json!({}));
+        let mut options = lsp_initialization_options(language_server_id, worktree)?;
 
         let options_obj = options
             .as_object_mut()
@@ -189,32 +208,12 @@ impl LanguageServer for JdtlsServer {
             .entry("resolveAdditionalTextEditsSupport")
             .or_insert(json!(true));
 
-        if self.debugger.plugin_path().is_some() {
-            return self
-                .debugger
-                .inject_plugin_into_options(Some(options))
-                .map(Some)
-                .map_err(|err| format!("Failed to inject debugger plugin into options: {err}"));
+        if let Some(debugger) = self.worktree_debugger(&worktree.root_path()) {
+            Debugger::inject_plugin_into_options(&debugger.plugin, &mut options)
+                .map_err(|err| format!("Failed to inject debugger plugin into options: {err}"))?;
         }
 
         Ok(Some(options))
-    }
-
-    fn workspace_configuration(
-        &mut self,
-        language_server_id: &LanguageServerId,
-        worktree: &Worktree,
-    ) -> zed::Result<Option<Value>> {
-        if let Ok(Some(settings)) = LspSettings::for_worktree(language_server_id.as_ref(), worktree)
-            .map(|lsp_settings| lsp_settings.settings)
-        {
-            Ok(Some(settings))
-        } else {
-            self.initialization_options(language_server_id, worktree)
-                .map(|init_options| {
-                    init_options.and_then(|init_options| init_options.get("settings").cloned())
-                })
-        }
     }
 
     fn label_for_completion(
@@ -401,5 +400,32 @@ impl LanguageServer for JdtlsServer {
             }
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod worktree_debugger_tests {
+    use super::*;
+
+    #[test]
+    fn worktrees_select_and_clear_bundles_independently() {
+        let mut server = JdtlsServer::new();
+        for (workspace, jar) in [("/a", "a.jar"), ("/b", "b.jar")] {
+            server.register_debugger(workspace.into(), Ok(jar.into()), Some(workspace.into()));
+        }
+        for (workspace, jar) in [("/a", "a.jar"), ("/b", "b.jar")] {
+            let bundle = server.worktree_debugger(workspace).unwrap();
+            assert_eq!(bundle.plugin, PathBuf::from(jar));
+            assert_eq!(
+                bundle.test_bundle_host.as_deref(),
+                Some(std::path::Path::new(workspace))
+            );
+        }
+        server.register_debugger("/b".into(), Err("unavailable".into()), None);
+        assert!(server.worktree_debugger("/b").is_none());
+        assert_eq!(
+            server.worktree_debugger("/a").unwrap().plugin,
+            PathBuf::from("a.jar")
+        );
     }
 }

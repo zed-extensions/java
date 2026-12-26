@@ -1,4 +1,7 @@
-use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use percent_encoding::{
+    percent_decode_str, utf8_percent_encode, AsciiSet, CONTROLS, NON_ALPHANUMERIC,
+};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 const PATH_ENCODE_SET: AsciiSet = NON_ALPHANUMERIC
@@ -13,6 +16,40 @@ const PATH_ENCODE_SET: AsciiSet = NON_ALPHANUMERIC
 /// Convert a filesystem path to an RFC 3986 percent-encoded `file://` URI.
 pub fn path_to_file_uri(path: &Path) -> String {
     file_uri_from_path_string(&path.to_string_lossy(), cfg!(windows))
+}
+
+/// Characters Zed percent-encodes in the `file://` URIs it sends language
+/// servers (`url::Url::from_file_path`, plus `[` and `]`).
+pub const ZED_PATH_ENCODE_SET: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'%')
+    .add(b'<')
+    .add(b'>')
+    .add(b'?')
+    .add(b'[')
+    .add(b'\\')
+    .add(b']')
+    .add(b'`')
+    .add(b'{')
+    .add(b'}');
+
+/// A path's `file://` URI spelled exactly the way Zed sends worktree roots.
+/// Unlike [`path_to_file_uri`], this leaves `(`, `!`, `'` and similar
+/// unencoded, for servers that compare URIs with Zed's verbatim.
+pub fn zed_file_uri(path: &str, windows: bool) -> String {
+    if !windows {
+        return format!("file://{}", utf8_percent_encode(path, ZED_PATH_ENCODE_SET));
+    }
+    let path = normalize_windows_path(path);
+    match path.strip_prefix("//") {
+        Some(unc) => format!("file://{}", utf8_percent_encode(unc, ZED_PATH_ENCODE_SET)),
+        None => format!(
+            "file:///{}",
+            utf8_percent_encode(path.trim_start_matches('/'), ZED_PATH_ENCODE_SET)
+        ),
+    }
 }
 
 /// Convert a `file://` URI back to a filesystem path.
@@ -43,18 +80,15 @@ pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
     }
 }
 
-fn file_uri_from_path_string(path: &str, windows: bool) -> String {
-    let mut normalized = if windows {
-        path.replace('\\', "/")
+/// [`path_to_file_uri`] for a path given as a string, with the platform
+/// spelled out (the WASM extension runs on a different OS than its paths).
+pub fn file_uri_from_path_string(path: &str, windows: bool) -> String {
+    let normalized = if windows {
+        Cow::Owned(normalize_windows_path(path))
     } else {
-        path.to_string()
+        Cow::Borrowed(path)
     };
     if windows {
-        if let Some(unc) = normalized.strip_prefix("//?/UNC/") {
-            normalized = format!("//{unc}");
-        } else if let Some(verbatim) = normalized.strip_prefix("//?/") {
-            normalized = verbatim.to_string();
-        }
         if let Some(unc) = normalized.strip_prefix("//") {
             return format!("file://{}", utf8_percent_encode(unc, &PATH_ENCODE_SET));
         }
@@ -68,6 +102,17 @@ fn file_uri_from_path_string(path: &str, windows: bool) -> String {
         "{prefix}{}",
         utf8_percent_encode(&normalized, &PATH_ENCODE_SET)
     )
+}
+
+fn normalize_windows_path(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    if let Some(unc) = normalized.strip_prefix("//?/UNC/") {
+        return format!("//{unc}");
+    }
+    if let Some(verbatim) = normalized.strip_prefix("//?/") {
+        return verbatim.to_owned();
+    }
+    normalized
 }
 
 #[cfg(test)]
@@ -123,6 +168,42 @@ mod tests {
         assert_eq!(
             file_uri_from_path_string(r"\\?\UNC\server\share\A.java", true),
             "file://server/share/A.java"
+        );
+        assert_eq!(
+            zed_file_uri(r"\\?\C:\work (copy)\A.java", true),
+            "file:///C:/work%20(copy)/A.java"
+        );
+        assert_eq!(
+            zed_file_uri(r"\\?\UNC\server\share\A.java", true),
+            "file://server/share/A.java"
+        );
+    }
+
+    #[test]
+    fn zed_uris_keep_sub_delimiters_unencoded() {
+        assert_eq!(
+            zed_file_uri("/Users/me/shop (copy)", false),
+            "file:///Users/me/shop%20(copy)"
+        );
+        assert_eq!(
+            zed_file_uri("/p/a+b&c,d;e=f!g$h'i*j^k|l@m~n", false),
+            "file:///p/a+b&c,d;e=f!g$h'i*j^k|l@m~n"
+        );
+        assert_eq!(
+            zed_file_uri("/p/[x] #1 50%", false),
+            "file:///p/%5Bx%5D%20%231%2050%25"
+        );
+        assert_eq!(
+            zed_file_uri("/Users/josé", false),
+            "file:///Users/jos%C3%A9"
+        );
+        assert_eq!(
+            zed_file_uri(r"C:\Users\me\a b", true),
+            "file:///C:/Users/me/a%20b"
+        );
+        assert_eq!(
+            zed_file_uri(r"\\server\share\p", true),
+            "file://server/share/p"
         );
     }
 }

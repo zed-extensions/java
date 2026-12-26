@@ -16,7 +16,7 @@ use proxy_common::encode_lsp;
 use crate::channel::{build_eval_diagnostics, EditorChannel, INJECTED_ID_PREFIX};
 use crate::model::model_to_commands;
 use crate::server::{BuildOutcome, GradleServer};
-use crate::transport::LsWriter;
+use proxy_common::FrameWriter;
 
 const MAX_TRANSPORT_RETRIES: usize = 3;
 
@@ -26,7 +26,7 @@ pub struct SyncScheduler {
     state: Arc<Mutex<SyncState>>,
     server: GradleServer,
     channel: Arc<EditorChannel>,
-    ls_writer: LsWriter,
+    ls_writer: FrameWriter,
     project_dir: String,
 }
 
@@ -38,14 +38,31 @@ struct SyncState {
     /// A monotonically increasing key so a superseding sync can cancel the
     /// in-flight build.
     seq: u64,
-    active_key: Option<String>,
+}
+
+impl SyncState {
+    fn begin_build(&mut self) -> u64 {
+        self.running = true;
+        self.pending = false;
+        self.seq += 1;
+        self.seq
+    }
+
+    /// Only the first save for this build starts a cancellation sequence.
+    fn request_rerun(&mut self) -> Option<String> {
+        if self.pending {
+            return None;
+        }
+        self.pending = true;
+        Some(cancellation_key(self.seq))
+    }
 }
 
 impl SyncScheduler {
     pub fn new(
         server: GradleServer,
         channel: Arc<EditorChannel>,
-        ls_writer: LsWriter,
+        ls_writer: FrameWriter,
         project_dir: String,
     ) -> Self {
         Self {
@@ -63,8 +80,7 @@ impl SyncScheduler {
     pub async fn request(&self) {
         let mut state = self.state.lock().await;
         if state.running {
-            state.pending = true;
-            let key = state.active_key.clone();
+            let key = state.request_rerun();
             drop(state);
             if let Some(key) = key {
                 // Cancel the in-flight build; the pending rerun picks up the change.
@@ -75,10 +91,7 @@ impl SyncScheduler {
             }
             return;
         }
-        state.running = true;
-        state.seq += 1;
-        let seq = state.seq;
-        state.active_key = Some(cancellation_key(seq));
+        let seq = state.begin_build();
         drop(state);
         self.spawn_worker(seq);
     }
@@ -112,13 +125,9 @@ impl SyncScheduler {
                 }
                 if !s.pending {
                     s.running = false;
-                    s.active_key = None;
                     break;
                 }
-                s.pending = false;
-                s.seq += 1;
-                seq = s.seq;
-                s.active_key = Some(cancellation_key(seq));
+                seq = s.begin_build();
             }
         });
     }
@@ -141,7 +150,14 @@ impl SyncScheduler {
                         "method": "workspace/executeCommand",
                         "params": { "command": command, "arguments": arguments }
                     });
-                    self.ls_writer.send(encode_lsp(&msg).into_bytes()).await;
+                    if self
+                        .ls_writer
+                        .write(encode_lsp(&msg).into_bytes())
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
                 None
             }
@@ -186,4 +202,21 @@ fn default_build_file(project_dir: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_burst_of_saves_cancels_each_build_once() {
+        let mut state = SyncState::default();
+        let first = state.begin_build();
+        assert_eq!(state.request_rerun(), Some(cancellation_key(first)));
+        assert_eq!(state.request_rerun(), None);
+        assert_eq!(state.request_rerun(), None);
+        let next = state.begin_build();
+        assert_ne!(first, next);
+        assert_eq!(state.request_rerun(), Some(cancellation_key(next)));
+    }
 }

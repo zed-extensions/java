@@ -16,11 +16,19 @@ use crate::{
 pub trait Downloadable {
     const INSTALL_PATH: &'static str;
 
+    /// A version the extension is coupled to: always installed, never looked
+    /// up remotely or substituted by the update-check cache.
+    const PINNED_VERSION: Option<&'static str> = None;
+
     fn find_local(&self) -> Option<PathBuf>;
 
-    fn loaded(&self) -> bool;
-
-    fn fetch_latest_version(&self, worktree: &Worktree) -> zed::Result<String>;
+    /// The newest available version. Components with a
+    /// [`PINNED_VERSION`](Self::PINNED_VERSION) need not implement it.
+    fn fetch_latest_version(&self, _worktree: &Worktree) -> zed::Result<String> {
+        Self::PINNED_VERSION
+            .map(str::to_string)
+            .ok_or_else(|| format!("{} has no version source", Self::INSTALL_PATH))
+    }
 
     fn download(
         &mut self,
@@ -45,6 +53,9 @@ pub trait Downloadable {
         configuration: &Option<Value>,
         worktree: &Worktree,
     ) -> zed::Result<(String, bool)> {
+        if let Some(version) = Self::PINNED_VERSION {
+            return Ok((version.to_string(), false));
+        }
         if get_check_updates(configuration) == CheckUpdates::Always
             && let Some(version) = fresh_cached_version(&self.update_check_path())
         {
