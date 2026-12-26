@@ -8,23 +8,30 @@
 //! (`JetBrains/intellij-server` on Open VSX), whose `server-bundle.json` pins
 //! the server build it was released with. Archive names follow a fixed
 //! per-platform pattern on `download.jetbrains.com`.
+//!
+//! JetBrains publishes the SHA-256 of every archive next to it
+//! (`<archive>.sha256`), and an archive is only unpacked when it matches
+//! ([`crate::integrity`]). The hash comes from `download.jetbrains.com`, which
+//! redirects the archive itself to a CDN, so the check catches a damaged or
+//! swapped download, not a compromised `download.jetbrains.com`.
 
 use std::{
-    fs,
+    fs::{self, File},
     path::{Path, PathBuf},
 };
 
 use serde::Deserialize;
 use zed_extension_api::{
-    self as zed, Architecture, DownloadedFileType, LanguageServerId, Os, Worktree,
-    current_platform, download_file,
+    self as zed, Architecture, LanguageServerId, Os, Worktree, current_platform,
     http_client::{HttpMethod, HttpRequest, fetch},
     make_file_executable,
     serde_json::{self, Value},
 };
 
 use crate::{
+    archive::{ArchiveFormat, unpack},
     downloadable::Downloadable,
+    integrity::{download_verified, published_sha256},
     util::{create_path_if_not_exists, promote_staged, staging_path, with_download_status},
 };
 
@@ -32,9 +39,14 @@ const INSTALL_PATH: &str = "intellij";
 const STABLE_RELEASE_MARKER: &str = ".stable-release";
 /// Directory (inside a version directory) holding the unpacked server.
 const SERVER_DIR: &str = "server";
+/// The downloaded archive and the directory it is unpacked into, both inside
+/// the staging directory, which `download` removes when an install ends.
+const STAGED_ARCHIVE: &str = "archive";
+const STAGED_CONTENT: &str = "content";
 const OPEN_VSX_EXTENSION: &str = "JetBrains/intellij-server";
 const PRE_RELEASE_PROPERTY: &str = "Microsoft.VisualStudio.Code.PreRelease";
 const DOWNLOAD_BASE: &str = "https://download.jetbrains.com/language-server/intellij-server";
+const LABEL: &str = "IntelliJ server";
 
 pub struct Intellij;
 
@@ -75,26 +87,13 @@ impl Downloadable for Intellij {
             return Ok(server_dir);
         }
 
-        let (_, suffix, file_type) = platform_artifacts(current_platform())?;
-        let url = format!("{DOWNLOAD_BASE}/{version}/intellij-server-{version}{suffix}");
+        let archive = ServerArchive::new(version, current_platform())?;
         let staging = staging_path(Path::new(INSTALL_PATH), version)?;
         let installed = with_download_status(language_server_id, || {
             create_path_if_not_exists(&version_dir)
                 .map_err(|err| format!("Failed to create IntelliJ server directory: {err}"))?;
-            download_file(&url, &staging.to_string_lossy(), file_type)
-                .map_err(|err| format!("Failed to download IntelliJ server from {url}: {err}"))?;
-
-            // Archives wrap the server in a single top-level directory
-            // (e.g. `intellij-server-2027.1/`); promote it to a stable name.
-            let root = find_server_root(&staging, os)
-                .ok_or("Downloaded IntelliJ server archive did not contain bin/intellij-server")?;
-            // Fix permissions before the install becomes visible as `server/`,
-            // so an interrupted pass is retried by the next download instead
-            // of leaving a half-executable install that `find_local` accepts.
-            if os != Os::Windows {
-                restore_executable_bits(&root)?;
-            }
-            promote_staged(&root, &server_dir, is_complete, "IntelliJ server")
+            let root = stage_server(&archive, &staging, os)?;
+            promote_staged(&root, &server_dir, is_complete, LABEL)
         });
         let _ = fs::remove_dir_all(&staging);
         installed?;
@@ -103,6 +102,70 @@ impl Downloadable for Intellij {
         prune_old_versions(Path::new(INSTALL_PATH), version, os);
         Ok(server_dir)
     }
+}
+
+/// The server archive of one build for one platform.
+struct ServerArchive {
+    name: String,
+    url: String,
+    format: ArchiveFormat,
+}
+
+impl ServerArchive {
+    fn new(version: &str, platform: (Os, Architecture)) -> zed::Result<Self> {
+        let (_, suffix, format) = platform_artifacts(platform)?;
+        let name = format!("intellij-server-{version}{suffix}");
+        let url = format!("{DOWNLOAD_BASE}/{version}/{name}");
+        Ok(Self { name, url, format })
+    }
+
+    fn checksum_url(&self) -> String {
+        format!("{}.sha256", self.url)
+    }
+}
+
+/// Download `archive` into `staging`, check it against the SHA-256 JetBrains
+/// publishes for it, unpack it and return the server root, ready to be
+/// promoted. Nothing is unpacked from an archive that does not match.
+fn stage_server(archive: &ServerArchive, staging: &Path, os: Os) -> zed::Result<PathBuf> {
+    let expected = published_sha256(&archive.checksum_url(), &archive.name)?;
+    create_path_if_not_exists(staging)
+        .map_err(|err| format!("Failed to create IntelliJ server staging directory: {err}"))?;
+    let file = download_verified(
+        &archive.url,
+        &staging.join(STAGED_ARCHIVE),
+        &expected,
+        LABEL,
+    )?;
+    let content = staging.join(STAGED_CONTENT);
+    let (root, executables) = unpack_server(file, &content, archive.format, os)?;
+    // Fix permissions before the install becomes visible as `server/`,
+    // so an interrupted pass is retried by the next download instead
+    // of leaving a half-executable install that `find_local` accepts.
+    if os != Os::Windows {
+        executables
+            .iter()
+            .try_for_each(|path| set_executable(path))?;
+        restore_executable_bits(&root)?;
+    }
+    Ok(root)
+}
+
+/// Unpack the checked archive into `content` and return the server root and
+/// the files the archive marks executable.
+fn unpack_server(
+    archive: File,
+    content: &Path,
+    format: ArchiveFormat,
+    os: Os,
+) -> zed::Result<(PathBuf, Vec<PathBuf>)> {
+    let executables = unpack(archive, content, format)
+        .map_err(|err| format!("Failed to unpack the {LABEL}: {err}"))?;
+    // Archives wrap the server in a single top-level directory
+    // (e.g. `intellij-server-2027.1/`); promote it to a stable name.
+    let root = find_server_root(content, os)
+        .ok_or("Downloaded IntelliJ server archive did not contain bin/intellij-server")?;
+    Ok((root, executables))
 }
 
 fn record_stable_release(version_dir: &Path) -> zed::Result<()> {
@@ -202,8 +265,8 @@ fn get_json(url: &str) -> zed::Result<Value> {
 /// platform. The macOS `.sit` archives are plain zip files.
 fn platform_artifacts(
     platform: (Os, Architecture),
-) -> zed::Result<(&'static str, &'static str, DownloadedFileType)> {
-    use DownloadedFileType::{GzipTar, Zip};
+) -> zed::Result<(&'static str, &'static str, ArchiveFormat)> {
+    use ArchiveFormat::{GzipTar, Zip};
     Ok(match platform {
         (Os::Mac, Architecture::Aarch64) => ("darwin-arm64", "-aarch64.sit", Zip),
         (Os::Mac, Architecture::X8664) => ("darwin-x64", ".sit", Zip),
@@ -309,10 +372,11 @@ fn version_key(version: &str) -> Vec<u64> {
         .collect()
 }
 
-/// Zip extraction does not reliably preserve Unix permissions, and the server
-/// launches several native helpers (the launcher, the bundled JBR's `java`,
-/// `jspawnhelper`, pty4j's spawn helper). Re-apply the executable bit to every
-/// file in a `bin/` directory and to the known helpers.
+/// The server launches several native helpers (the launcher, the bundled
+/// JBR's `java`, `jspawnhelper`, pty4j's spawn helper), and zip archives do
+/// not reliably record Unix permissions. On top of the permissions the
+/// archive records, apply the executable bit to every file in a `bin/`
+/// directory and to the known helpers.
 fn restore_executable_bits(server_dir: &Path) -> zed::Result<()> {
     let mut pending = vec![server_dir.to_path_buf()];
     while let Some(dir) = pending.pop() {
@@ -328,13 +392,17 @@ fn restore_executable_bits(server_dir: &Path) -> zed::Result<()> {
             if file_type.is_dir() {
                 pending.push(path);
             } else if file_type.is_file() && (in_bin || is_native_helper(&path)) {
-                make_file_executable(&path.to_string_lossy()).map_err(|err| {
-                    format!("Failed to make {} executable: {err}", path.display())
-                })?;
+                set_executable(&path)?;
             }
         }
     }
     Ok(())
+}
+
+/// WASI cannot set permissions, so Zed sets the executable bit.
+fn set_executable(path: &Path) -> zed::Result<()> {
+    make_file_executable(&path.to_string_lossy())
+        .map_err(|err| format!("Failed to make {} executable: {err}", path.display()))
 }
 
 fn is_native_helper(path: &Path) -> bool {
@@ -433,18 +501,99 @@ mod tests {
 
     #[test]
     fn archive_suffixes_match_jetbrains_naming() {
+        use ArchiveFormat::{GzipTar, Zip};
         let cases = [
-            ((Os::Mac, Architecture::Aarch64), "-aarch64.sit"),
-            ((Os::Mac, Architecture::X8664), ".sit"),
-            ((Os::Linux, Architecture::Aarch64), "-aarch64.tar.gz"),
-            ((Os::Linux, Architecture::X8664), ".tar.gz"),
-            ((Os::Windows, Architecture::Aarch64), "-aarch64.win.zip"),
-            ((Os::Windows, Architecture::X8664), ".win.zip"),
+            ((Os::Mac, Architecture::Aarch64), "-aarch64.sit", Zip),
+            ((Os::Mac, Architecture::X8664), ".sit", Zip),
+            (
+                (Os::Linux, Architecture::Aarch64),
+                "-aarch64.tar.gz",
+                GzipTar,
+            ),
+            ((Os::Linux, Architecture::X8664), ".tar.gz", GzipTar),
+            (
+                (Os::Windows, Architecture::Aarch64),
+                "-aarch64.win.zip",
+                Zip,
+            ),
+            ((Os::Windows, Architecture::X8664), ".win.zip", Zip),
         ];
-        for (platform, suffix) in cases {
-            assert_eq!(platform_artifacts(platform).unwrap().1, suffix);
+        for (platform, suffix, format) in cases {
+            let (_, actual_suffix, actual_format) = platform_artifacts(platform).unwrap();
+            assert_eq!((actual_suffix, actual_format), (suffix, format));
         }
         assert!(platform_artifacts((Os::Linux, Architecture::X86)).is_err());
+    }
+
+    #[test]
+    fn checksum_is_published_next_to_the_archive() {
+        let archive = ServerArchive::new("271.4960.0", (Os::Linux, Architecture::Aarch64)).unwrap();
+        assert_eq!(archive.name, "intellij-server-271.4960.0-aarch64.tar.gz");
+        assert_eq!(
+            archive.url,
+            "https://download.jetbrains.com/language-server/intellij-server/271.4960.0/\
+             intellij-server-271.4960.0-aarch64.tar.gz"
+        );
+        assert_eq!(archive.checksum_url(), format!("{}.sha256", archive.url));
+        assert!(ServerArchive::new("271.4960.0", (Os::Linux, Architecture::X86)).is_err());
+    }
+
+    fn server_zip(dir: &Path, launcher: &str) -> File {
+        use std::io::Write;
+        use zip::{ZipWriter, write::SimpleFileOptions};
+
+        let path = dir.join(STAGED_ARCHIVE);
+        let mut zip = ZipWriter::new(File::create(&path).unwrap());
+        let options = SimpleFileOptions::default().unix_permissions(0o755);
+        zip.start_file(launcher, options).unwrap();
+        zip.write_all(b"launcher").unwrap();
+        zip.finish().unwrap();
+        File::open(path).unwrap()
+    }
+
+    #[test]
+    fn unpacked_archive_yields_the_server_root_and_its_executables() {
+        let staging = temp_dir("unpack");
+        fs::create_dir_all(&staging).unwrap();
+        let archive = server_zip(&staging, "intellij-server-2027.1/bin/intellij-server");
+        let content = staging.join(STAGED_CONTENT);
+
+        let (root, executables) =
+            unpack_server(archive, &content, ArchiveFormat::Zip, Os::Mac).unwrap();
+
+        assert_eq!(root, content.join("intellij-server-2027.1"));
+        assert_eq!(executables, [launcher_path(&root, Os::Mac)]);
+        fs::remove_dir_all(staging).unwrap();
+    }
+
+    #[test]
+    fn flat_archive_is_its_own_server_root() {
+        let staging = temp_dir("unpack-flat");
+        fs::create_dir_all(&staging).unwrap();
+        let archive = server_zip(&staging, "bin/intellij-server.exe");
+        let content = staging.join(STAGED_CONTENT);
+
+        let (root, _) = unpack_server(archive, &content, ArchiveFormat::Zip, Os::Windows).unwrap();
+
+        assert_eq!(root, content);
+        fs::remove_dir_all(staging).unwrap();
+    }
+
+    #[test]
+    fn archive_without_the_launcher_is_refused() {
+        let staging = temp_dir("no-launcher");
+        fs::create_dir_all(&staging).unwrap();
+        let archive = server_zip(&staging, "intellij-server-2027.1/bin/other");
+
+        let unpacked = unpack_server(
+            archive,
+            &staging.join(STAGED_CONTENT),
+            ArchiveFormat::Zip,
+            Os::Mac,
+        );
+
+        assert!(unpacked.unwrap_err().contains("bin/intellij-server"));
+        fs::remove_dir_all(staging).unwrap();
     }
 
     #[test]

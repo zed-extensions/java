@@ -10,11 +10,16 @@ crate-type = ["cdylib"]
 path = "src/java.rs"
 
 [dependencies]
+flate2 = "1.1.9"
+hex = "0.4.3"
 proxy-common.workspace = true
 regex = "1.12.2"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
+sha2 = "0.10.9"
+tar = { version = "0.4.46", default-features = false }
 zed_extension_api = "0.7.0"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 proxy-common = { workspace = true, features = ["test-util"] }
