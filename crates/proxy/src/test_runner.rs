@@ -49,7 +49,7 @@ pub async fn start(adapter_port: u16) -> io::Result<(u16, u16)> {
     let ports = (dap.local_addr()?.port(), results.local_addr()?.port());
     tokio::spawn(async move {
         if let Err(error) = serve(dap, results, adapter_port, CONNECT_TIMEOUT).await {
-            crate::lsp_warn!("Java test session ended: {error}");
+            java_proxy::lsp_warn!("Java test session ended: {error}");
         }
     });
     Ok(ports)
@@ -91,7 +91,7 @@ async fn serve(
     tokio::select! {
         result = &mut relay => result,
         result = drain_results(results, &output) => {
-            if let Err(error) = result { crate::lsp_warn!("Java test result connection ended: {error}"); }
+            if let Err(error) = result { java_proxy::lsp_warn!("Java test result connection ended: {error}"); }
             finished.send_replace(true);
             relay.await
         }

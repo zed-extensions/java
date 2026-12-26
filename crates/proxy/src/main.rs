@@ -1,28 +1,27 @@
 mod completions;
 mod decompile;
-mod http;
-mod log;
+use java_proxy::{http::Channel, lsp_warn, navigation_cache, Backend, Routers};
+use proxy_common::contract::{JavaServer, ProxyRequest, DECOMPILED_DIR, LIBRARY_SOURCES_DIR};
 mod test_runner;
 
 use completions::{process_completions, sanitize_resolved_completion};
 use decompile::{DecompileCoordinator, Priority, RewriteJob, RewriteMode};
+#[cfg(test)]
+use proxy_common::contract::sha1_hex as hex_encode;
 use proxy_common::{
-    contains_subslice, encode_lsp, file_uri_to_path, parse_lsp_content,
-    platform::{monitor_parent, stop_child},
-    raw_has_id, AsyncLspReader, FrameWriter, PendingResponses,
+    contains_subslice, encode_lsp, file_uri_to_path, parse_lsp_content, raw_has_id, AsyncLspReader,
+    FrameWriter, PendingResponses,
 };
 use serde_json::{json, Value};
-use sha1::{Digest, Sha1};
+#[cfg(test)]
+use std::fs;
 use std::{
     collections::{HashMap, HashSet},
-    env, fs, io,
-    path::Path,
-    process::{self, Stdio},
+    io,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex, OnceLock,
     },
-    time::Duration,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,9 +55,7 @@ type ActiveRewrites = Arc<Mutex<HashMap<Value, u64>>>;
 type SharedSuppressedResponses = Arc<Mutex<HashSet<Value>>>;
 type LatestWorkspaceJob = Arc<Mutex<Option<u64>>>;
 
-use tokio::{io::AsyncRead, net::TcpListener, process::Command, time::timeout};
-
-const DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+use tokio::io::AsyncRead;
 
 struct StdinContext {
     writer: FrameWriter,
@@ -95,171 +92,89 @@ enum OutputRoute {
 }
 
 fn main() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let result = runtime.block_on(run());
-    // Tokio stdin can still have a blocking read pending after the editor pump is dropped.
-    runtime.shutdown_timeout(DRAIN_TIMEOUT);
-    if let Err(error) = result {
-        eprintln!("java-lsp-proxy: {error}");
-        process::exit(1);
-    }
+    java_proxy::run::<Jdtls>();
 }
+struct Jdtls;
+impl Backend for Jdtls {
+    const SERVER: JavaServer = JavaServer::Jdtls;
+    fn start(
+        writer: FrameWriter,
+        reader: tokio::process::ChildStdout,
+        output: FrameWriter,
+        pending: Arc<PendingResponses>,
+        prefix: String,
+    ) -> Routers {
+        let decompile =
+            DecompileCoordinator::new(writer.clone(), Arc::clone(&pending), prefix.clone());
 
-async fn run() -> io::Result<()> {
-    let (output, mut output_task) = FrameWriter::start(tokio::io::stdout());
-    log::init(output.clone());
+        let job_counter = Arc::new(AtomicU64::new(1));
 
-    let result = run_proxy(&output, &mut output_task).await;
-    if let Err(error) = &result {
-        lsp_error!("{error}");
-    }
-    output.close();
-    if !output_task.is_finished() && timeout(DRAIN_TIMEOUT, &mut output_task).await.is_err() {
-        output_task.abort();
-        let _ = output_task.await;
-    }
-    result
-}
+        // Track requests whose responses may contain jdt:// URIs so they can be
+        // intercepted and rewritten.
+        let tracked_ids: TrackedRequests = Arc::new(Mutex::new(HashMap::new()));
+        let active_rewrites: ActiveRewrites = Arc::new(Mutex::new(HashMap::new()));
+        let suppressed_responses = SharedSuppressedResponses::default();
+        let latest_workspace_job = Arc::new(Mutex::new(None::<u64>));
 
-async fn run_proxy(
-    output: &FrameWriter,
-    output_task: &mut tokio::task::JoinHandle<io::Result<()>>,
-) -> io::Result<()> {
-    let args: Vec<String> = env::args().skip(1).collect();
+        let stdin_context = StdinContext {
+            writer: writer.clone(),
+            tracked: Arc::clone(&tracked_ids),
+            active: Arc::clone(&active_rewrites),
+            jobs: Arc::clone(&job_counter),
+            decompile: decompile.clone(),
+            output: output.clone(),
+            suppressed: Arc::clone(&suppressed_responses),
+            latest_workspace: Arc::clone(&latest_workspace_job),
+        };
 
-    if args.len() < 2 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Usage: java-lsp-proxy <workdir> <bin> [args...]",
-        ));
-    }
-
-    let workdir = &args[0];
-    let bin = &args[1];
-    let child_args = &args[2..];
-
-    lsp_info!("java-lsp-proxy starting: bin={bin}, workdir={workdir}");
-
-    let proxy_id = hex_encode(env::current_dir()?.to_string_lossy().trim_end_matches('/'));
-
-    let parent = monitor_parent();
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let port = listener.local_addr()?.port();
-    let port_dir = Path::new(workdir).join("proxy");
-    fs::create_dir_all(&port_dir)?;
-    let port_file = port_dir.join(&proxy_id);
-
-    #[cfg(windows)]
-    let mut cmd = if bin.ends_with(".bat") || bin.ends_with(".cmd") {
-        let mut cmd = Command::new("cmd");
-        cmd.args(["/C", bin]);
-        cmd
-    } else {
-        Command::new(bin)
-    };
-    #[cfg(not(windows))]
-    let mut cmd = Command::new(bin);
-
-    let mut child = cmd
-        .args(child_args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|error| io::Error::new(error.kind(), format!("Failed to spawn {bin}: {error}")))?;
-    lsp_info!("JDTLS process spawned (pid={})", child.id().unwrap());
-    if let Err(error) = fs::write(&port_file, port.to_string()) {
-        let _ = stop_child(&mut child).await;
-        return Err(error);
-    }
-    lsp_info!("HTTP server listening on 127.0.0.1:{port}");
-
-    let (child_stdin, mut child_writer_task) = FrameWriter::start(child.stdin.take().unwrap());
-    let child_stdout = child.stdout.take().unwrap();
-    let owned_id_prefix = format!("{proxy_id}-proxy-");
-    let pending = Arc::new(PendingResponses::new());
-    let decompile = DecompileCoordinator::new(
-        child_stdin.clone(),
-        Arc::clone(&pending),
-        owned_id_prefix.clone(),
-    );
-
-    let job_counter = Arc::new(AtomicU64::new(1));
-
-    // Track requests whose responses may contain jdt:// URIs so they can be
-    // intercepted and rewritten.
-    let tracked_ids: TrackedRequests = Arc::new(Mutex::new(HashMap::new()));
-    let active_rewrites: ActiveRewrites = Arc::new(Mutex::new(HashMap::new()));
-    let suppressed_responses = SharedSuppressedResponses::default();
-    let latest_workspace_job = Arc::new(Mutex::new(None::<u64>));
-
-    let stdin_context = StdinContext {
-        writer: child_stdin.clone(),
-        tracked: Arc::clone(&tracked_ids),
-        active: Arc::clone(&active_rewrites),
-        jobs: Arc::clone(&job_counter),
-        decompile: decompile.clone(),
-        output: output.clone(),
-        suppressed: Arc::clone(&suppressed_responses),
-        latest_workspace: Arc::clone(&latest_workspace_job),
-    };
-
-    let stdout_context = StdoutContext {
-        pending: Arc::clone(&pending),
-        tracked: Arc::clone(&tracked_ids),
-        active: Arc::clone(&active_rewrites),
-        decompile: decompile.clone(),
-        output: output.clone(),
-        suppressed: Arc::clone(&suppressed_responses),
-        latest_workspace: Arc::clone(&latest_workspace_job),
-    };
-    let mut server_pump = tokio::spawn(run_jdtls_output(child_stdout, stdout_context));
-    let status = tokio::select! {
-        status = child.wait() => Some(status),
-        _ = parent => None,
-        _ = run_zed_input(stdin_context) => None,
-        _ = http::serve(listener, child_stdin.clone(), pending.clone(), owned_id_prefix) => None,
-        _ = &mut child_writer_task => None,
-        _ = &mut server_pump => None,
-        _ = &mut *output_task => None,
-    };
-    let status = match status {
-        Some(status) => status,
-        None => stop_child(&mut child).await,
-    };
-    lsp_info!("JDTLS process exited: {status:?}");
-    child_stdin.close();
-    child_writer_task.abort();
-    // Drain final server frames and queued rewrites while stdout is writable.
-    // A stalled editor must release both the router and the completion callbacks.
-    let stop_pump = server_pump.abort_handle();
-    let stop_output = output_task.abort_handle();
-    let cleanup = async {
-        if !server_pump.is_finished() {
-            let _ = server_pump.await;
+        let stdout_context = StdoutContext {
+            pending: Arc::clone(&pending),
+            tracked: Arc::clone(&tracked_ids),
+            active: Arc::clone(&active_rewrites),
+            decompile: decompile.clone(),
+            output: output.clone(),
+            suppressed: Arc::clone(&suppressed_responses),
+            latest_workspace: Arc::clone(&latest_workspace_job),
+        };
+        Routers {
+            input: Box::pin(run_zed_input(stdin_context)),
+            output: tokio::spawn(run_jdtls_output(reader, stdout_context)),
+            shutdown: Box::pin(async move {
+                decompile.shutdown().await;
+                decompile.cleanup_cache();
+            }),
         }
-        pending.clear();
-        decompile.shutdown().await;
-    };
-    tokio::pin!(cleanup);
-    if timeout(DRAIN_TIMEOUT, &mut cleanup).await.is_err() {
-        stop_output.abort();
-        stop_pump.abort();
-        cleanup.await;
     }
-    decompile.cleanup_cache();
-    let _ = fs::remove_file(port_file);
-    status.map(|_| ())
+    async fn request(channel: Channel, request: ProxyRequest) -> Value {
+        if request.method != "zed/javaTestRunner/start" {
+            return channel.request(request).await;
+        }
+        let adapter_port = request.params["adapterPort"]
+            .as_u64()
+            .and_then(|port| u16::try_from(port).ok())
+            .filter(|port| *port > 0);
+        let result = match adapter_port {
+            Some(port) => crate::test_runner::start(port).await,
+            None => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid DAP port",
+            )),
+        };
+        match result {
+            Ok((dap_port, result_port)) => serde_json::json!({
+                "result": { "dapPort": dap_port, "resultPort": result_port }
+            }),
+            Err(error) => serde_json::json!({
+                "error": { "code": -32603, "message": error.to_string() }
+            }),
+        }
+    }
 }
 
 async fn run_zed_input(context: StdinContext) {
     let mut reader = AsyncLspReader::new(tokio::io::stdin());
     while let Ok(Some(raw)) = reader.read_message().await {
-        let raw = if raw_has_id(&raw) && contains_subslice(&raw, b"jdtls_decompiled") {
+        let raw = if raw_has_id(&raw) && contains_subslice(&raw, DECOMPILED_DIR.as_bytes()) {
             tokio::task::spawn_blocking(move || rewrite_request_uri(raw))
                 .await
                 .unwrap()
@@ -277,13 +192,22 @@ async fn run_zed_input(context: StdinContext) {
 async fn route_zed_message(context: &StdinContext, raw: &[u8]) -> InputRoute {
     if !raw_has_id(raw)
         && !contains_subslice(raw, b"$/cancelRequest")
-        && !contains_subslice(raw, b"jdtls_decompiled")
+        && !contains_subslice(raw, DECOMPILED_DIR.as_bytes())
+        && !contains_subslice(raw, LIBRARY_SOURCES_DIR.as_bytes())
     {
         return InputRoute::Forward;
     }
     let Some(message) = parse_lsp_content(raw) else {
         return InputRoute::Forward;
     };
+    if contains_subslice(raw, LIBRARY_SOURCES_DIR.as_bytes()) {
+        if let Some(route) = navigation_cache::route_foreign(&message, LIBRARY_SOURCES_DIR) {
+            if let navigation_cache::Foreign::Respond(response) = route {
+                let _ = context.output.send_value(&response).await;
+            }
+            return InputRoute::Consumed;
+        }
+    }
     if message.get("method").and_then(Value::as_str) == Some("$/cancelRequest") {
         return route_zed_cancellation(context, &message).await;
     }
@@ -300,7 +224,7 @@ async fn route_zed_message(context: &StdinContext, raw: &[u8]) -> InputRoute {
 /// file back to their original `jdt://` URI before forwarding to JDTLS. This is
 /// what makes further navigation *inside* a decompiled class work.
 fn rewrite_request_uri(raw: Vec<u8>) -> Vec<u8> {
-    if !contains_subslice(&raw, b"jdtls_decompiled") {
+    if !contains_subslice(&raw, DECOMPILED_DIR.as_bytes()) {
         return raw;
     }
     let Some(mut message) = parse_lsp_content(&raw) else {
@@ -330,23 +254,7 @@ fn rewrite_request_uri(raw: Vec<u8>) -> Vec<u8> {
 /// Whether an editor notification concerns a decompiled-source document whose
 /// lifecycle JDTLS must not observe.
 fn is_decompiled_document_notification(message: &Value) -> bool {
-    let Some(method) = message.get("method").and_then(Value::as_str) else {
-        return false;
-    };
-    if !matches!(
-        method,
-        "textDocument/didOpen"
-            | "textDocument/didChange"
-            | "textDocument/didSave"
-            | "textDocument/didClose"
-    ) {
-        return false;
-    }
-
-    message
-        .pointer("/params/textDocument/uri")
-        .and_then(Value::as_str)
-        .is_some_and(|uri| uri.contains("jdtls_decompiled"))
+    navigation_cache::is_lifecycle_notification_in(message, DECOMPILED_DIR)
 }
 
 async fn route_zed_cancellation(context: &StdinContext, message: &Value) -> InputRoute {
@@ -576,10 +484,6 @@ async fn queue_rewrite_response(
 
 // --- Utilities ---
 
-fn hex_encode(s: &str) -> String {
-    hex::encode(Sha1::digest(s.as_bytes()))
-}
-
 fn clear_latest_workspace(latest: &Mutex<Option<u64>>, token: u64) {
     let mut latest = latest.lock().unwrap();
     if *latest == Some(token) {
@@ -800,6 +704,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn jdtls_never_sees_intellij_library_sources() {
+        let fixture = RoutingFixture::new();
+        let context = fixture.stdin_context();
+        let uri = proxy_common::test_util::cached_document_uri(LIBRARY_SOURCES_DIR);
+        let did_open = json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": uri, "languageId": "java", "version": 1, "text": "" } }
+        });
+        assert_eq!(
+            route_zed_message(&context, &frame(&did_open)).await,
+            InputRoute::Consumed
+        );
+
+        let hover = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "textDocument/hover",
+            "params": { "textDocument": { "uri": uri }, "position": { "line": 0, "character": 0 } }
+        });
+        assert_eq!(
+            route_zed_message(&context, &frame(&hover)).await,
+            InputRoute::Consumed
+        );
+        assert!(fixture.tracked.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn stdin_router_tracks_requests_and_forwards_cancellation_before_rewrite() {
         let fixture = RoutingFixture::new();
         let context = fixture.stdin_context();
@@ -880,7 +812,7 @@ mod tests {
             "method": "textDocument/didOpen",
             "params": {
                 "textDocument": {
-                    "uri": "file:///tmp/jdtls_decompiled/session_x/uri_y/String.java"
+                    "uri": proxy_common::test_util::cached_document_uri(DECOMPILED_DIR)
                 }
             }
         })));
@@ -896,7 +828,7 @@ mod tests {
             "method": "textDocument/publishDiagnostics",
             "params": {
                 "textDocument": {
-                    "uri": "file:///tmp/jdtls_decompiled/session_x/uri_y/String.java"
+                    "uri": proxy_common::test_util::cached_document_uri(DECOMPILED_DIR)
                 }
             }
         })));
@@ -911,7 +843,7 @@ mod tests {
             "method": "textDocument/didOpen",
             "params": {
                 "textDocument": {
-                    "uri": "file:///tmp/jdtls_decompiled/session_x/uri_y/String.java",
+                    "uri": proxy_common::test_util::cached_document_uri(DECOMPILED_DIR),
                     "text": "id"
                 }
             }

@@ -2,8 +2,9 @@ use zed_extension_api::{
     self as zed, CodeLabel, LanguageServerId, Worktree,
     lsp::{Completion, Symbol},
     serde_json::Value,
-    settings::LspSettings,
 };
+
+use crate::config::lsp_settings;
 
 pub trait LanguageServer {
     const SERVER_ID: &'static str;
@@ -25,13 +26,11 @@ pub trait LanguageServer {
         language_server_id: &LanguageServerId,
         worktree: &Worktree,
     ) -> zed::Result<Option<Value>> {
-        if let Ok(Some(settings)) = LspSettings::for_worktree(language_server_id.as_ref(), worktree)
-            .map(|lsp_settings| lsp_settings.settings)
-        {
-            Ok(Some(settings))
-        } else {
-            self.initialization_options(language_server_id, worktree)
-                .map(|opts| opts.and_then(|o| o.get("settings").cloned()))
+        match lsp_settings(language_server_id, worktree) {
+            Some(settings) => Ok(Some(settings)),
+            None => self
+                .initialization_options(language_server_id, worktree)
+                .map(|opts| opts.and_then(|o| o.get("settings").cloned())),
         }
     }
 

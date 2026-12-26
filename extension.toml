@@ -30,11 +30,32 @@ commit = "1852ea17b7f60fb3f9d84e0b1555d56b46b39fb1"
 name = "Eclipse JDT Language Server"
 language = "Java"
 
+# JetBrains' proprietary IntelliJ server (requires an IntelliJ IDEA Ultimate
+# subscription). Opt-in: only started when listed in `languages.Java.language_servers`,
+# and refuses to start until `lsp.intellij.settings.accept_eula` is set; see README
+# "IntelliJ Language Server". (Zed versions before `opt_in_languages` ignore the key
+# and start it by default, where it fails with the accept-EULA message; there only
+# `"!intellij"` in `language_servers` keeps it from starting.)
+[language_servers.intellij]
+name = "IntelliJ Language Server"
+language = "Java"
+opt_in_languages = ["Java"]
+
 [language_servers.gradle-language-server]
 name = "Gradle Language Server"
 languages = ["Gradle", "Gradle KTS"]
 
 [debug_adapters.Java]
+
+# Debugging through the IntelliJ language server's built-in DAP server
+# (`start_debug_server`); requires the `intellij` server to be running.
+# Names are the server's debug types: Zed sends the adapter name as the DAP
+# `adapterID`, which the server uses to pick its JVM, Gradle or Bazel launcher.
+[debug_adapters.intellij_jvm]
+
+[debug_adapters.intellij_gradle]
+
+[debug_adapters.intellij_bazel]
 
 [debug_locators.java]
 

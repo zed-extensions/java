@@ -4,15 +4,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use proxy_common::contract;
 use zed_extension_api::{
     self as zed, CodeLabel, CodeLabelSpan, LanguageServerId, Worktree,
     lsp::{Completion, CompletionKind, Symbol, SymbolKind},
     serde_json::{Value, json},
-    settings::LspSettings,
 };
 
 use crate::{
-    config::{get_java_home, is_lombok_enabled, jdtls_path_setting},
+    config::{get_java_home, is_lombok_enabled, jdtls_path_setting, lsp_initialization_options},
     debugger::Debugger,
     downloadable::Downloadable,
     jdk::Jdk,
@@ -22,14 +22,14 @@ use crate::{
         jdtls_heap_args, jdtls_java_executable,
     },
     language_server::LanguageServer,
-    proxy::Proxy,
-    util::{path_to_file_uri, path_to_string},
+    native_binary::NativeBinary,
+    util::{path_to_file_uri, path_to_string, refuse_cache_worktree},
 };
 
 pub struct JdtlsServer {
     pub jdtls: Jdtls,
     pub lombok: Lombok,
-    pub proxy: Proxy,
+    pub proxy: NativeBinary,
     pub jdk: Jdk,
     pub debugger: Debugger,
     pub cached_workspace: Option<String>,
@@ -40,10 +40,10 @@ pub struct JdtlsServer {
 impl JdtlsServer {
     pub fn new() -> Self {
         Self {
-            jdtls: Jdtls::new(),
-            lombok: Lombok::new(),
-            proxy: Proxy::new(),
-            jdk: Jdk::new(),
+            jdtls: Jdtls,
+            lombok: Lombok,
+            proxy: NativeBinary::JDTLS_PROXY,
+            jdk: Jdk,
             debugger: Debugger::new(),
             cached_workspace: None,
             language_server_id: None,
@@ -64,6 +64,9 @@ impl LanguageServer for JdtlsServer {
         language_server_id: &LanguageServerId,
         worktree: &Worktree,
     ) -> zed::Result<zed::Command> {
+        // Its proxy keeps IntelliJ library sources from JDTLS anyway.
+        refuse_cache_worktree(worktree, &[contract::LIBRARY_SOURCES_DIR], "JDTLS")?;
+
         let current_dir =
             env::current_dir().map_err(|err| format!("Failed to get current directory: {err}"))?;
 
@@ -170,10 +173,7 @@ impl LanguageServer for JdtlsServer {
         language_server_id: &LanguageServerId,
         worktree: &Worktree,
     ) -> zed::Result<Option<Value>> {
-        let mut options = LspSettings::for_worktree(language_server_id.as_ref(), worktree)
-            .map(|lsp_settings| lsp_settings.initialization_options)
-            .map_err(|err| format!("Failed to get LSP settings for worktree: {err}"))?
-            .unwrap_or_else(|| json!({}));
+        let mut options = lsp_initialization_options(language_server_id, worktree)?;
 
         let options_obj = options
             .as_object_mut()
@@ -205,23 +205,6 @@ impl LanguageServer for JdtlsServer {
         }
 
         Ok(Some(options))
-    }
-
-    fn workspace_configuration(
-        &mut self,
-        language_server_id: &LanguageServerId,
-        worktree: &Worktree,
-    ) -> zed::Result<Option<Value>> {
-        if let Ok(Some(settings)) = LspSettings::for_worktree(language_server_id.as_ref(), worktree)
-            .map(|lsp_settings| lsp_settings.settings)
-        {
-            Ok(Some(settings))
-        } else {
-            self.initialization_options(language_server_id, worktree)
-                .map(|init_options| {
-                    init_options.and_then(|init_options| init_options.get("settings").cloned())
-                })
-        }
     }
 
     fn label_for_completion(

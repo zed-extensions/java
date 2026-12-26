@@ -1,0 +1,211 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "oneOf": [
+    {
+      "title": "Launch",
+      "properties": {
+        "request": {
+          "type": "string",
+          "enum": [
+            "launch"
+          ],
+          "description": "Launch a JVM program."
+        },
+        "mainClass": {
+          "type": "string",
+          "description": "Fully-qualified name of the main class to run."
+        },
+        "file": {
+          "type": "string",
+          "description": "Path to the source file declaring the main class. Used to launch directly from a file, and to disambiguate when the main class name is declared in more than one file. Use $ZED_FILE for the focused file."
+        },
+        "args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Program arguments passed to the main class."
+        },
+        "vmArgs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "JVM arguments."
+        },
+        "classPaths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Class path to run with instead of the one of the main class's module. Lets a class the project does not know run."
+        },
+        "modulePaths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "JPMS module path to run with. If empty, the LSP server resolves it from the project model when the main class belongs to a named Java module."
+        },
+        "moduleName": {
+          "type": "string",
+          "description": "Name of the JPMS module that owns the main class, launched as `-m moduleName/mainClass`. If empty, the LSP server resolves it from the project model."
+        },
+        "javaExec": {
+          "type": "string",
+          "description": "Path to the java executable. If empty, the JDK of the module is used."
+        },
+        "cwd": {
+          "type": "string",
+          "description": "Working directory for the launched process.",
+          "default": "$ZED_WORKTREE_ROOT"
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Extra environment variables for the launched process."
+        },
+        "console": {
+          "type": "string",
+          "enum": [
+            "internalConsole",
+            "integratedTerminal",
+            "externalTerminal"
+          ],
+          "default": "integratedTerminal",
+          "description": "Where to run the program."
+        },
+        "stepFilters": {
+          "type": "object",
+          "description": "Which code a step does not enter. Without it the IDE defaults apply: JDK classes, synthetic methods and class loaders are skipped.",
+          "properties": {
+            "skipClasses": {
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "enum": [
+                      "$JDK",
+                      "java.lang.ClassLoader",
+                      ""
+                    ],
+                    "enumDescriptions": [
+                      "The IDE default filter list: the JDK and common frameworks.",
+                      "The class loader classes.",
+                      "A class name pattern, such as com.acme.*."
+                    ]
+                  },
+                  {
+                    "type": "string"
+                  }
+                ]
+              },
+              "description": "Classes a step does not enter. An empty list turns the class filters off, so a step enters the JDK. The $Libraries entry of vscode-java-debug has no equivalent and is ignored."
+            },
+            "skipSynthetics": {
+              "type": "boolean",
+              "description": "Skip synthetic methods. The default is true."
+            },
+            "skipConstructors": {
+              "type": "boolean",
+              "description": "Skip constructors. The default is false."
+            },
+            "skipGetters": {
+              "type": "boolean",
+              "description": "Skip simple getters. The default is false."
+            },
+            "skipClassLoaders": {
+              "type": "boolean",
+              "description": "Skip class loaders. The default is true."
+            }
+          }
+        }
+      },
+      "required": [
+        "request",
+        "mainClass"
+      ]
+    },
+    {
+      "title": "Attach",
+      "properties": {
+        "request": {
+          "type": "string",
+          "enum": [
+            "attach"
+          ],
+          "description": "Attach the IntelliJ debugger to a JVM listening for JDWP."
+        },
+        "hostName": {
+          "type": "string",
+          "description": "Host the JVM is listening on.",
+          "default": "localhost"
+        },
+        "port": {
+          "type": "number",
+          "description": "JDWP port the JVM is listening on.",
+          "default": 5005
+        },
+        "timeout": {
+          "type": "number",
+          "description": "Connection timeout in milliseconds.",
+          "default": 30000
+        },
+        "stepFilters": {
+          "type": "object",
+          "description": "Which code a step does not enter. Without it the IDE defaults apply: JDK classes, synthetic methods and class loaders are skipped.",
+          "properties": {
+            "skipClasses": {
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "enum": [
+                      "$JDK",
+                      "java.lang.ClassLoader",
+                      ""
+                    ],
+                    "enumDescriptions": [
+                      "The IDE default filter list: the JDK and common frameworks.",
+                      "The class loader classes.",
+                      "A class name pattern, such as com.acme.*."
+                    ]
+                  },
+                  {
+                    "type": "string"
+                  }
+                ]
+              },
+              "description": "Classes a step does not enter. An empty list turns the class filters off, so a step enters the JDK. The $Libraries entry of vscode-java-debug has no equivalent and is ignored."
+            },
+            "skipSynthetics": {
+              "type": "boolean",
+              "description": "Skip synthetic methods. The default is true."
+            },
+            "skipConstructors": {
+              "type": "boolean",
+              "description": "Skip constructors. The default is false."
+            },
+            "skipGetters": {
+              "type": "boolean",
+              "description": "Skip simple getters. The default is false."
+            },
+            "skipClassLoaders": {
+              "type": "boolean",
+              "description": "Skip class loaders. The default is true."
+            }
+          }
+        }
+      },
+      "required": [
+        "request",
+        "port"
+      ]
+    }
+  ]
+}
