@@ -16,7 +16,7 @@ use proxy_common::encode_lsp;
 use crate::channel::{build_eval_diagnostics, EditorChannel, INJECTED_ID_PREFIX};
 use crate::model::model_to_commands;
 use crate::server::{BuildOutcome, GradleServer};
-use crate::transport::LsWriter;
+use proxy_common::FrameWriter;
 
 const MAX_TRANSPORT_RETRIES: usize = 3;
 
@@ -26,7 +26,7 @@ pub struct SyncScheduler {
     state: Arc<Mutex<SyncState>>,
     server: GradleServer,
     channel: Arc<EditorChannel>,
-    ls_writer: LsWriter,
+    ls_writer: FrameWriter,
     project_dir: String,
 }
 
@@ -45,7 +45,7 @@ impl SyncScheduler {
     pub fn new(
         server: GradleServer,
         channel: Arc<EditorChannel>,
-        ls_writer: LsWriter,
+        ls_writer: FrameWriter,
         project_dir: String,
     ) -> Self {
         Self {
@@ -141,7 +141,14 @@ impl SyncScheduler {
                         "method": "workspace/executeCommand",
                         "params": { "command": command, "arguments": arguments }
                     });
-                    self.ls_writer.send(encode_lsp(&msg).into_bytes()).await;
+                    if self
+                        .ls_writer
+                        .write(encode_lsp(&msg).into_bytes())
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
                 None
             }

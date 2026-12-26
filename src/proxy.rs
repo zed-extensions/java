@@ -4,16 +4,13 @@ use std::{
 };
 
 use zed_extension_api::{
-    self as zed, DownloadedFileType, LanguageServerId, LanguageServerInstallationStatus, Worktree,
-    serde_json::Value, set_language_server_installation_status,
+    self as zed, DownloadedFileType, LanguageServerId, LanguageServerInstallationStatus,
+    set_language_server_installation_status,
 };
 
-use crate::{
-    config::get_lsp_proxy_path,
-    util::{
-        NATIVE_BIN_DIR, extension_release_version, find_native_binary, platform_asset_name,
-        platform_exec_name, remove_all_directories_except,
-    },
+use crate::util::{
+    NATIVE_BIN_DIR, extension_release_version, find_native_binary, platform_asset_name,
+    platform_exec_name, remove_all_directories_except,
 };
 
 const PROXY_BINARY: &str = "java-lsp-proxy";
@@ -29,11 +26,16 @@ impl Proxy {
 
     pub fn binary_path(
         &mut self,
-        configuration: &Option<Value>,
+        configured_path: Option<String>,
         language_server_id: &LanguageServerId,
-        worktree: &Worktree,
     ) -> zed::Result<String> {
-        let path = self.get_or_download(language_server_id, configuration, worktree)?;
+        if let Some(path) = configured_path {
+            return Ok(path);
+        }
+        let path = match self.find_local() {
+            Some(path) => path,
+            None => self.download(&extension_release_version(), language_server_id)?,
+        };
         Ok(path.to_string_lossy().to_string())
     }
 
@@ -85,24 +87,6 @@ impl Proxy {
         let _ = remove_all_directories_except(PROXY_INSTALL_PATH, version);
 
         Ok(PathBuf::from(bin_path))
-    }
-
-    /// Resolve an explicit override, reuse the extension-bound proxy, or download it.
-    fn get_or_download(
-        &mut self,
-        language_server_id: &LanguageServerId,
-        configuration: &Option<Value>,
-        worktree: &Worktree,
-    ) -> zed::Result<PathBuf> {
-        if let Some(path) = get_lsp_proxy_path(configuration, worktree) {
-            return Ok(PathBuf::from(path));
-        }
-
-        if let Some(path) = self.find_local() {
-            return Ok(path);
-        }
-
-        self.download(&extension_release_version(), language_server_id)
     }
 }
 

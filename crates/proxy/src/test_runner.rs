@@ -1,27 +1,23 @@
-use std::{
-    collections::HashMap,
-    io::{self, Read, Write},
-    net::{Shutdown, TcpListener, TcpStream},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
-    thread,
-    time::{Duration, Instant},
+use proxy_common::{encode_lsp, parse_lsp_content, AsyncLspReader};
+use std::{collections::HashMap, io, time::Duration};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::{tcp::OwnedWriteHalf, TcpListener, TcpStream},
+    sync::{watch, Mutex},
+    time::timeout,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const POLL_INTERVAL: Duration = Duration::from_millis(25);
 const RESULT_GRACE: Duration = Duration::from_millis(500);
 
 struct EditorOutput {
-    stream: TcpStream,
+    stream: OwnedWriteHalf,
     next_seq: u64,
     reverse_requests: HashMap<u64, u64>,
 }
 
 impl EditorOutput {
-    fn send(&mut self, mut message: serde_json::Value) -> io::Result<()> {
+    async fn send(&mut self, mut message: serde_json::Value) -> io::Result<()> {
         let sequence = self.next_seq;
         self.next_seq += 1;
         if message["type"] == "request" {
@@ -30,181 +26,133 @@ impl EditorOutput {
             }
         }
         message["seq"] = sequence.into();
-        self.stream
-            .write_all(proxy_common::encode_lsp(&message).as_bytes())
+        self.stream.write_all(encode_lsp(&message).as_bytes()).await
     }
 }
 
-fn read_dap(
-    reader: &mut proxy_common::LspReader<&TcpStream>,
+async fn read_dap<R: AsyncRead + Unpin>(
+    reader: &mut AsyncLspReader<R>,
 ) -> io::Result<Option<serde_json::Value>> {
     reader
-        .read_message()?
+        .read_message()
+        .await?
         .map(|raw| {
-            proxy_common::parse_lsp_content(&raw)
+            parse_lsp_content(&raw)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid DAP message"))
         })
         .transpose()
 }
 
-pub fn start(adapter_port: u16) -> io::Result<(u16, u16)> {
-    let dap = bind_listener()?;
-    let results = bind_listener()?;
+pub async fn start(adapter_port: u16) -> io::Result<(u16, u16)> {
+    let dap = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let results = TcpListener::bind(("127.0.0.1", 0)).await?;
     let ports = (dap.local_addr()?.port(), results.local_addr()?.port());
-    thread::Builder::new()
-        .name("java-test-session".into())
-        .spawn(move || {
-            if let Err(error) = serve(dap, results, adapter_port, CONNECT_TIMEOUT) {
-                crate::lsp_warn!("Java test session ended: {error}");
-            }
-        })?;
+    tokio::spawn(async move {
+        if let Err(error) = serve(dap, results, adapter_port, CONNECT_TIMEOUT).await {
+            crate::lsp_warn!("Java test session ended: {error}");
+        }
+    });
     Ok(ports)
 }
 
-fn bind_listener() -> io::Result<TcpListener> {
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    listener.set_nonblocking(true)?;
-    Ok(listener)
-}
-
-fn accept(listener: TcpListener, keep_waiting: impl Fn() -> bool) -> io::Result<Option<TcpStream>> {
-    while keep_waiting() {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                stream.set_nonblocking(false)?;
-                return Ok(Some(stream));
-            }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(POLL_INTERVAL);
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(None)
-}
-
-fn serve(
+async fn serve(
     dap: TcpListener,
     results: TcpListener,
     adapter_port: u16,
-    timeout: Duration,
+    connect_timeout: Duration,
 ) -> io::Result<()> {
-    let deadline = Instant::now() + timeout;
-    let Some(editor) = accept(dap, || Instant::now() < deadline)? else {
+    let Ok(editor) = timeout(connect_timeout, dap.accept()).await else {
         return Ok(());
     };
-    let adapter = TcpStream::connect_timeout(&([127, 0, 0, 1], adapter_port).into(), timeout)?;
-    let finished = AtomicBool::new(false);
-    let results_done = AtomicBool::new(false);
-    let output = Arc::new(Mutex::new(EditorOutput {
-        stream: editor.try_clone()?,
-        next_seq: 1,
-        reverse_requests: HashMap::new(),
-    }));
-    thread::scope(|scope| {
-        scope.spawn(|| {
-            if let Err(error) = drain_results(results, &finished, &output) {
-                crate::lsp_warn!("Java test result connection ended: {error}");
-            }
-            results_done.store(true, Ordering::Release);
-        });
-        let result = relay(&editor, &adapter, &output, &results_done);
-        finished.store(true, Ordering::Relaxed);
-        result
-    })
-}
-
-fn relay(
-    editor: &TcpStream,
-    adapter: &TcpStream,
-    output: &Mutex<EditorOutput>,
-    results_done: &AtomicBool,
-) -> io::Result<()> {
+    let (editor, _) = editor?;
+    drop(dap);
+    let adapter = timeout(
+        connect_timeout,
+        TcpStream::connect(("127.0.0.1", adapter_port)),
+    )
+    .await??;
     editor.set_nodelay(true)?;
     adapter.set_nodelay(true)?;
-    thread::scope(|scope| {
-        let request = scope.spawn(|| {
-            let result = forward_requests(editor, adapter, output);
-            let _ = adapter.shutdown(Shutdown::Both);
-            result
-        });
-        let response = forward_responses(adapter, output, results_done);
-        let _ = editor.shutdown(Shutdown::Both);
-        let _ = adapter.shutdown(Shutdown::Both);
-        let request = request.join().unwrap();
-        response.and(request)
-    })
+    let (editor_read, editor_write) = editor.into_split();
+    let (adapter_read, adapter_write) = adapter.into_split();
+    let output = Mutex::new(EditorOutput {
+        stream: editor_write,
+        next_seq: 1,
+        reverse_requests: HashMap::new(),
+    });
+    let (finished, results_done) = watch::channel(false);
+    let relay = async {
+        tokio::select! {
+            result = forward_requests(editor_read, adapter_write, &output) => result,
+            result = forward_responses(adapter_read, &output, results_done) => result,
+        }
+    };
+    tokio::pin!(relay);
+    tokio::select! {
+        result = &mut relay => result,
+        result = drain_results(results, &output) => {
+            if let Err(error) = result { crate::lsp_warn!("Java test result connection ended: {error}"); }
+            finished.send_replace(true);
+            relay.await
+        }
+    }
 }
 
-fn forward_requests(
-    editor: &TcpStream,
-    mut adapter: &TcpStream,
+async fn forward_requests(
+    editor: impl AsyncRead + Unpin,
+    mut adapter: impl AsyncWrite + Unpin,
     output: &Mutex<EditorOutput>,
 ) -> io::Result<()> {
-    let mut reader = proxy_common::LspReader::new(editor);
-    while let Some(mut message) = read_dap(&mut reader)? {
+    let mut reader = AsyncLspReader::new(editor);
+    while let Some(mut message) = read_dap(&mut reader).await? {
         if message["type"] == "response" {
             if let Some(seq) = message["request_seq"].as_u64() {
-                if let Some(original) = output.lock().unwrap().reverse_requests.remove(&seq) {
+                if let Some(original) = output.lock().await.reverse_requests.remove(&seq) {
                     message["request_seq"] = original.into();
                 }
             }
         }
-        adapter.write_all(proxy_common::encode_lsp(&message).as_bytes())?;
+        adapter.write_all(encode_lsp(&message).as_bytes()).await?;
     }
     Ok(())
 }
 
-fn forward_responses(
-    adapter: &TcpStream,
+async fn forward_responses(
+    adapter: impl AsyncRead + Unpin,
     output: &Mutex<EditorOutput>,
-    results_done: &AtomicBool,
+    mut results_done: watch::Receiver<bool>,
 ) -> io::Result<()> {
-    let mut reader = proxy_common::LspReader::new(adapter);
-    while let Some(message) = read_dap(&mut reader)? {
+    let mut reader = AsyncLspReader::new(adapter);
+    while let Some(message) = read_dap(&mut reader).await? {
         if message["type"] == "event" && message["event"] == "terminated" {
-            let deadline = Instant::now() + RESULT_GRACE;
-            while !results_done.load(Ordering::Acquire) && Instant::now() < deadline {
-                thread::sleep(POLL_INTERVAL);
-            }
+            let _ = timeout(RESULT_GRACE, results_done.wait_for(|done| *done)).await;
         }
-        output.lock().unwrap().send(message)?;
+        output.lock().await.send(message).await?;
     }
     Ok(())
 }
 
-fn drain_results(
-    listener: TcpListener,
-    finished: &AtomicBool,
-    output: &Mutex<EditorOutput>,
-) -> io::Result<()> {
-    let active = || !finished.load(Ordering::Relaxed);
-    let Some(mut stream) = accept(listener, active)? else {
-        return Ok(());
-    };
-    stream.set_read_timeout(Some(POLL_INTERVAL))?;
+async fn drain_results(listener: TcpListener, output: &Mutex<EditorOutput>) -> io::Result<()> {
+    let (mut stream, _) = listener.accept().await?;
+    drop(listener);
     let mut buffer = [0; 4096];
     let mut decoder = ResultDecoder::default();
-    while active() {
-        match stream.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(count) => {
-                for text in decoder.push(&buffer[..count]) {
-                    output.lock().unwrap().send(serde_json::json!({
-                        "type": "event", "event": "output",
-                        "body": { "category": "stderr", "output": text }
-                    }))?;
-                }
-            }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-                ) => {}
-            Err(error) => return Err(error),
+    loop {
+        let count = stream.read(&mut buffer).await?;
+        if count == 0 {
+            return Ok(());
+        }
+        for text in decoder.push(&buffer[..count]) {
+            output
+                .lock()
+                .await
+                .send(serde_json::json!({
+                    "type": "event", "event": "output",
+                    "body": { "category": "stderr", "output": text }
+                }))
+                .await?;
         }
     }
-    Ok(())
 }
 
 #[derive(Default)]
@@ -279,51 +227,60 @@ impl ResultDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
 
-    #[test]
-    fn editor_disconnect_releases_results_with_or_without_a_connected_runner() {
+    async fn test_message<R: AsyncRead + Unpin>(
+        reader: &mut AsyncLspReader<R>,
+    ) -> serde_json::Value {
+        timeout(Duration::from_secs(2), read_dap(reader))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn editor_disconnect_releases_results_with_or_without_a_connected_runner() {
         for connect_runner in [false, true] {
-            let adapter = TcpListener::bind("127.0.0.1:0").unwrap();
+            let adapter = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let adapter_port = adapter.local_addr().unwrap().port();
-            let dap = bind_listener().unwrap();
-            let results = bind_listener().unwrap();
+            let dap = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let results = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = results.local_addr().unwrap();
-            let mut editor = TcpStream::connect(dap.local_addr().unwrap()).unwrap();
-            let runner = connect_runner.then(|| TcpStream::connect(address).unwrap());
-            let handler = thread::spawn(move || serve(dap, results, adapter_port, CONNECT_TIMEOUT));
-            let (mut adapter, _) = adapter.accept().unwrap();
-            editor
-                .set_read_timeout(Some(Duration::from_secs(1)))
-                .unwrap();
-            adapter
-                .set_read_timeout(Some(Duration::from_secs(1)))
-                .unwrap();
+            let mut editor = TcpStream::connect(dap.local_addr().unwrap()).await.unwrap();
+            let runner = if connect_runner {
+                Some(TcpStream::connect(address).await.unwrap())
+            } else {
+                None
+            };
+            let handler = tokio::spawn(serve(dap, results, adapter_port, CONNECT_TIMEOUT));
+            let (mut adapter, _) = adapter.accept().await.unwrap();
             let request = serde_json::json!({"seq": 1, "type": "request", "command": "initialize"});
             editor
                 .write_all(proxy_common::encode_lsp(&request).as_bytes())
+                .await
                 .unwrap();
-            let received = read_dap(&mut proxy_common::LspReader::new(&adapter))
-                .unwrap()
-                .unwrap();
+            let received = test_message(&mut AsyncLspReader::new(&mut adapter)).await;
             assert_eq!(received, request);
             let response = serde_json::json!({"seq": 2, "type": "response", "request_seq": 1, "command": "initialize", "success": true});
             adapter
                 .write_all(proxy_common::encode_lsp(&response).as_bytes())
+                .await
                 .unwrap();
-            let received = read_dap(&mut proxy_common::LspReader::new(&editor))
-                .unwrap()
-                .unwrap();
+            let received = test_message(&mut AsyncLspReader::new(&mut editor)).await;
             assert_eq!(received["request_seq"], 1);
             drop(editor);
-            handler.join().unwrap().unwrap();
-            assert!(TcpStream::connect(address).is_err());
+            timeout(Duration::from_secs(2), handler)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(TcpStream::connect(address).await.is_err());
             if let Some(mut runner) = runner {
-                runner
-                    .set_read_timeout(Some(Duration::from_secs(1)))
-                    .unwrap();
                 let mut message = [0];
-                match runner.read(&mut message) {
+                match timeout(Duration::from_secs(1), runner.read(&mut message))
+                    .await
+                    .unwrap()
+                {
                     Ok(0) => {}
                     Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
                     result => panic!("Expected the result connection to close, got {result:?}"),
@@ -352,21 +309,21 @@ mod tests {
         assert!(output.contains("failure\nstack"));
     }
 
-    #[test]
-    fn failures_are_sent_to_editor_before_terminated() {
-        let adapter_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let dap = bind_listener().unwrap();
-        let results = bind_listener().unwrap();
-        let mut editor = TcpStream::connect(dap.local_addr().unwrap()).unwrap();
-        editor
-            .set_read_timeout(Some(Duration::from_secs(2)))
+    #[tokio::test]
+    async fn failures_are_sent_to_editor_before_terminated() {
+        let adapter_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dap = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let results = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut editor = TcpStream::connect(dap.local_addr().unwrap()).await.unwrap();
+        let mut runner = TcpStream::connect(results.local_addr().unwrap())
+            .await
             .unwrap();
-        let mut runner = TcpStream::connect(results.local_addr().unwrap()).unwrap();
         let adapter_port = adapter_listener.local_addr().unwrap().port();
-        let handler = thread::spawn(move || serve(dap, results, adapter_port, CONNECT_TIMEOUT));
-        let (mut adapter, _) = adapter_listener.accept().unwrap();
+        let handler = tokio::spawn(serve(dap, results, adapter_port, CONNECT_TIMEOUT));
+        let (mut adapter, _) = adapter_listener.accept().await.unwrap();
         runner
             .write_all("%FAILED 1,example\n%TRACES \nexpected 2 but was 1\n%TRACEE \n".as_bytes())
+            .await
             .unwrap();
         drop(runner);
         adapter
@@ -376,11 +333,12 @@ mod tests {
                 }))
                 .as_bytes(),
             )
+            .await
             .unwrap();
-        let mut reader = proxy_common::LspReader::new(&editor);
+        let mut reader = AsyncLspReader::new(&mut editor);
         let mut text = String::new();
         loop {
-            let message = read_dap(&mut reader).unwrap().unwrap();
+            let message = test_message(&mut reader).await;
             if message["event"] == "terminated" {
                 break;
             }
@@ -396,27 +354,26 @@ mod tests {
                 }))
                 .as_bytes(),
             )
+            .await
             .unwrap();
         drop(editor);
         drop(adapter);
-        handler.join().unwrap().unwrap();
+        timeout(Duration::from_secs(2), handler)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 
-    #[test]
-    fn reverse_request_responses_keep_the_adapters_original_sequence() {
-        let adapter_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let dap = bind_listener().unwrap();
-        let results = bind_listener().unwrap();
-        let mut editor = TcpStream::connect(dap.local_addr().unwrap()).unwrap();
+    #[tokio::test]
+    async fn reverse_request_responses_keep_the_adapters_original_sequence() {
+        let adapter_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dap = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let results = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut editor = TcpStream::connect(dap.local_addr().unwrap()).await.unwrap();
         let adapter_port = adapter_listener.local_addr().unwrap().port();
-        let handler = thread::spawn(move || serve(dap, results, adapter_port, CONNECT_TIMEOUT));
-        let (mut adapter, _) = adapter_listener.accept().unwrap();
-        editor
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        adapter
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
+        let handler = tokio::spawn(serve(dap, results, adapter_port, CONNECT_TIMEOUT));
+        let (mut adapter, _) = adapter_listener.accept().await.unwrap();
         adapter
             .write_all(
                 proxy_common::encode_lsp(&serde_json::json!({
@@ -424,10 +381,9 @@ mod tests {
                 }))
                 .as_bytes(),
             )
+            .await
             .unwrap();
-        let request = read_dap(&mut proxy_common::LspReader::new(&editor))
-            .unwrap()
-            .unwrap();
+        let request = test_message(&mut AsyncLspReader::new(&mut editor)).await;
         let proxy_seq = request["seq"].as_u64().unwrap();
         assert_ne!(proxy_seq, 73);
         editor
@@ -438,24 +394,29 @@ mod tests {
                 }))
                 .as_bytes(),
             )
+            .await
             .unwrap();
-        let response = read_dap(&mut proxy_common::LspReader::new(&adapter))
-            .unwrap()
-            .unwrap();
+        let response = test_message(&mut AsyncLspReader::new(&mut adapter)).await;
         assert_eq!(response["request_seq"], 73);
         drop(editor);
         drop(adapter);
-        handler.join().unwrap().unwrap();
+        timeout(Duration::from_secs(2), handler)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 
-    #[test]
-    fn both_ports_close_when_editor_never_connects() {
-        let dap = bind_listener().unwrap();
-        let results = bind_listener().unwrap();
+    #[tokio::test]
+    async fn both_ports_close_when_editor_never_connects() {
+        let dap = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let results = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dap_address = dap.local_addr().unwrap();
         let result_address = results.local_addr().unwrap();
-        serve(dap, results, 1, POLL_INTERVAL).unwrap();
-        assert!(TcpStream::connect(dap_address).is_err());
-        assert!(TcpStream::connect(result_address).is_err());
+        serve(dap, results, 1, Duration::from_millis(25))
+            .await
+            .unwrap();
+        assert!(TcpStream::connect(dap_address).await.is_err());
+        assert!(TcpStream::connect(result_address).await.is_err());
     }
 }

@@ -12,13 +12,14 @@ use zed_extension_api::{
 };
 
 use crate::{
-    config::{get_java_home, get_jdtls_home, get_jdtls_launcher, is_lombok_enabled},
+    config::{get_java_home, is_lombok_enabled, jdtls_path_setting},
     debugger::Debugger,
     downloadable::Downloadable,
     jdk::Jdk,
     jdtls::{
         Jdtls, Lombok, append_jdtls_data_args, build_jdtls_launch_args,
         get_configured_jdtls_data_path, get_default_jdtls_data_path, get_jdtls_launcher_from_path,
+        jdtls_heap_args, jdtls_java_executable,
     },
     language_server::LanguageServer,
     proxy::Proxy,
@@ -68,6 +69,7 @@ impl LanguageServer for JdtlsServer {
 
         let configuration = self.workspace_configuration(language_server_id, worktree)?;
         let configured_data_path = get_configured_jdtls_data_path(&configuration, worktree)
+            .and_then(|path| path.map(path_to_string).transpose())
             .map_err(|err| format!("Failed to determine JDTLS data path: {err}"))?;
 
         let mut env = Vec::new();
@@ -76,64 +78,69 @@ impl LanguageServer for JdtlsServer {
             env.push(("JAVA_HOME".to_string(), java_home));
         }
 
-        let proxy_path = self
-            .proxy
-            .binary_path(&configuration, language_server_id, worktree)
-            .map_err(|err| format!("Failed to get proxy binary path: {err}"))?;
-
-        let mut args = vec![
-            path_to_string(current_dir.clone())
-                .map_err(|err| format!("Failed to convert current directory to string: {err}"))?,
-        ];
-
-        let lombok_jvm_arg = if is_lombok_enabled(&configuration) {
-            let lombok_jar_path = self
-                .lombok
-                .get_or_download(language_server_id, &configuration, worktree)
-                .map_err(|err| format!("Failed to get Lombok jar path: {err}"))?;
-            let lombok_jar_path = path_to_string(lombok_jar_path)
-                .map_err(|err| format!("Failed to convert Lombok jar path to string: {err}"))?;
-
-            Some(format!("-javaagent:{lombok_jar_path}"))
+        let mut args = vec![path_to_string(current_dir)?];
+        let path_setting = |key| jdtls_path_setting(&configuration, worktree, key);
+        let custom_proxy = path_setting("lsp_proxy_path")?;
+        let lombok_enabled = is_lombok_enabled(&configuration);
+        let custom_lombok = if lombok_enabled {
+            path_setting("lombok_jar")?
         } else {
             None
         };
+        let lombok_arg = || -> zed::Result<Option<String>> {
+            if !lombok_enabled {
+                return Ok(None);
+            }
+            let path = match custom_lombok {
+                Some(path) => path,
+                None => path_to_string(
+                    self.lombok
+                        .get_or_download(language_server_id, &configuration, worktree)
+                        .map_err(|err| format!("Failed to get Lombok jar path: {err}"))?,
+                )?,
+            };
+            Ok(Some(format!("-javaagent:{path}")))
+        };
 
-        let configured_launcher = get_jdtls_launcher(&configuration, worktree)
-            .or_else(|| get_jdtls_launcher_from_path(worktree));
+        let configured_launcher =
+            path_setting("jdtls_launcher")?.or_else(|| get_jdtls_launcher_from_path(worktree));
         let test_bundle_host = if let Some(launcher) = configured_launcher {
+            let host = path_setting("jdtls_home")?.map(PathBuf::from);
             args.push(launcher);
-            if let Some(lombok_jvm_arg) = lombok_jvm_arg {
-                args.push(format!("--jvm-arg={lombok_jvm_arg}"));
+            if let Some(arg) = lombok_arg()? {
+                args.push(format!("--jvm-arg={arg}"));
             }
-            if let Some(data_path) = configured_data_path.as_deref() {
-                append_jdtls_data_args(&mut args, data_path)?;
+            if let Some(data_path) = configured_data_path {
+                append_jdtls_data_args(&mut args, data_path);
             }
-            get_jdtls_home(&configuration, worktree)?
+            host
         } else {
             let data_path = match configured_data_path {
                 Some(data_path) => data_path,
-                None => get_default_jdtls_data_path(worktree)
-                    .map_err(|err| format!("Failed to determine JDTLS data path: {err}"))?,
+                None => path_to_string(
+                    get_default_jdtls_data_path(worktree)
+                        .map_err(|err| format!("Failed to determine JDTLS data path: {err}"))?,
+                )?,
             };
+            let mut jvm_args = jdtls_heap_args(&configuration)?;
+            let java =
+                jdtls_java_executable(&configuration, worktree, language_server_id, &mut self.jdk)?;
+            jvm_args.extend(lombok_arg()?);
             let jdtls_path = self
                 .jdtls
                 .get_or_download(language_server_id, &configuration, worktree)
                 .map_err(|err| format!("Failed to get JDTLS binary path: {err}"))?;
             args.extend(
-                build_jdtls_launch_args(
-                    &jdtls_path,
-                    &data_path,
-                    &configuration,
-                    worktree,
-                    lombok_jvm_arg.into_iter().collect(),
-                    language_server_id,
-                    &mut self.jdk,
-                )
-                .map_err(|err| format!("Failed to build JDTLS launch arguments: {err}"))?,
+                build_jdtls_launch_args(&jdtls_path, data_path, java, jvm_args)
+                    .map_err(|err| format!("Failed to build JDTLS launch arguments: {err}"))?,
             );
             Some(jdtls_path)
         };
+
+        let proxy_path = self
+            .proxy
+            .binary_path(custom_proxy, language_server_id)
+            .map_err(|err| format!("Failed to get proxy binary path: {err}"))?;
 
         if let Err(err) =
             self.debugger
