@@ -1,4 +1,5 @@
 mod dap_relay;
+mod import_log;
 mod library_sources;
 mod navigation_links;
 
@@ -156,6 +157,12 @@ async fn run_output(
     let mut reader = AsyncLspReader::new(reader);
     let mut jobs = JoinSet::new();
     while let Ok(Some(raw)) = reader.read_message().await {
+        if let Some(message) = import_log_message(&raw) {
+            if output.send_value(&message).await.is_err() {
+                break;
+            }
+            continue;
+        }
         let has_jar = contains_subslice(&raw, b"\"jar:");
         let has_link = navigation_links::may_contain_links(&raw);
         if has_jar || has_link || (pending.has_owned_ids() && raw_has_id(&raw)) {
@@ -187,6 +194,15 @@ async fn run_output(
         }
     }
     jobs.join_all().await;
+}
+
+/// What the editor gets in place of `raw` when it is a line of the server's
+/// import log.
+fn import_log_message(raw: &[u8]) -> Option<Value> {
+    if !import_log::may_concern(raw) {
+        return None;
+    }
+    import_log::translate(&parse_lsp_content(raw)?)
 }
 
 async fn rewrite_output(
@@ -285,6 +301,35 @@ mod tests {
     fn frame(message: &Value) -> Vec<u8> {
         encode_lsp(message).into_bytes()
     }
+
+    #[tokio::test]
+    async fn the_import_log_reaches_the_editor_as_log_messages() {
+        let (to_editor, editor) = tokio::io::duplex(1 << 16);
+        let (output, _output_task) = FrameWriter::start(to_editor);
+        let mut editor = AsyncLspReader::new(editor);
+        let import_log = json!({
+            "jsonrpc": "2.0",
+            "method": "intellij/importLog",
+            "params": { "message": "[INFO] Scanning for projects...", "type": 3 }
+        });
+        let hover = json!({ "jsonrpc": "2.0", "id": 7, "result": null });
+        let from_server = [frame(&import_log), frame(&hover)].concat();
+
+        run_output(&from_server[..], output, Arc::new(PendingResponses::new())).await;
+
+        let mut received = Vec::new();
+        for _ in 0..2 {
+            let raw = editor.read_message().await.unwrap().unwrap();
+            received.push(parse_lsp_content(&raw).unwrap());
+        }
+        assert_eq!(received[0]["method"], "window/logMessage");
+        assert_eq!(
+            received[0]["params"]["message"],
+            "[import] [INFO] Scanning for projects..."
+        );
+        assert_eq!(received[1], hover);
+    }
+
     #[test]
     fn intellij_server_never_sees_jdtls_decompiled_sources() {
         let uri =
