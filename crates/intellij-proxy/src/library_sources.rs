@@ -162,7 +162,7 @@ fn materialize(uri: &str, root: &Path, record_prefix: bool) -> Option<String> {
     };
     // A missing archive (e.g. a sources jar still being downloaded) may
     // appear later.
-    let Some(archive) = ArchiveIdentity::of(&jar.archive) else {
+    let Some(archive) = FileStamp::of(&jar.archive) else {
         remember_miss(uri, None, Miss::Transient);
         return None;
     };
@@ -194,25 +194,7 @@ enum Miss {
     Transient,
 }
 
-/// Contents identity of an archive: a replaced archive (e.g. an upgraded JDK
-/// at the same path) gets fresh sources.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ArchiveIdentity {
-    len: u64,
-    modified: u128,
-}
-
-impl ArchiveIdentity {
-    fn of(archive: &Path) -> Option<Self> {
-        let metadata = fs::metadata(archive).ok()?;
-        Some(Self {
-            len: metadata.len(),
-            modified: modified_nanos(&metadata),
-        })
-    }
-}
-
-/// On-disk state of an extracted copy, to notice it being replaced or edited.
+/// Identity of a source archive or extracted file, including replacements at the same path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FileStamp {
     len: u64,
@@ -245,7 +227,7 @@ fn modified_nanos(metadata: &fs::Metadata) -> u128 {
 /// A `jar:` URI this process extracted.
 #[derive(Clone, Debug)]
 struct Extracted {
-    archive: ArchiveIdentity,
+    archive: FileStamp,
     target: PathBuf,
     size: u64,
     crc: u32,
@@ -270,7 +252,7 @@ fn remember_extracted(uri: &str, entry: Extracted) {
 
 /// The cached copy of a URI extracted earlier, without opening the archive,
 /// if neither the archive nor the copy changed since.
-fn reuse_extracted(uri: &str, archive: ArchiveIdentity, record_prefix: bool) -> Option<String> {
+fn reuse_extracted(uri: &str, archive: FileStamp, record_prefix: bool) -> Option<String> {
     let known = extracted().lock().unwrap().get(uri).cloned()?;
     (known.archive == archive
         && (known.prefix_recorded || !record_prefix)
@@ -281,7 +263,7 @@ fn reuse_extracted(uri: &str, archive: ArchiveIdentity, record_prefix: bool) -> 
 fn extract(
     jar: &JarUri<'_>,
     relative: &Path,
-    archive: ArchiveIdentity,
+    archive: FileStamp,
     root: &Path,
     record_prefix: bool,
 ) -> Result<Extracted, Miss> {
@@ -400,7 +382,7 @@ fn archive_key(archive: &Path) -> String {
 type Archive = zip::ZipArchive<BufReader<File>>;
 
 struct OpenArchive {
-    identity: ArchiveIdentity,
+    identity: FileStamp,
     zip: Archive,
 }
 
@@ -415,7 +397,7 @@ struct ArchiveSlot {
 /// has not changed.
 fn with_archive<T>(
     archive: &Path,
-    identity: ArchiveIdentity,
+    identity: FileStamp,
     f: impl FnOnce(&mut Archive) -> Result<T, Miss>,
 ) -> Result<T, Miss> {
     static OPEN: OnceLock<Mutex<HashMap<PathBuf, ArchiveSlot>>> = OnceLock::new();
@@ -466,7 +448,7 @@ fn miss_for_zip_error(error: &zip::result::ZipError) -> Miss {
 #[derive(Clone, Copy, Debug)]
 struct KnownMiss {
     /// Archive state the miss was observed with (`None`: does not depend on it).
-    archive: Option<ArchiveIdentity>,
+    archive: Option<FileStamp>,
     /// When a transient miss may be retried.
     retry_at: Option<Instant>,
 }
@@ -478,7 +460,7 @@ fn misses() -> &'static Mutex<HashMap<String, KnownMiss>> {
 
 /// Whether `uri` is known not to resolve, given the archive's current state
 /// (`None` before it is known).
-fn is_known_miss(uri: &str, archive: Option<ArchiveIdentity>) -> bool {
+fn is_known_miss(uri: &str, archive: Option<FileStamp>) -> bool {
     misses().lock().unwrap().get(uri).is_some_and(|miss| {
         miss.retry_at
             .is_none_or(|retry_at| Instant::now() < retry_at)
@@ -486,7 +468,7 @@ fn is_known_miss(uri: &str, archive: Option<ArchiveIdentity>) -> bool {
     })
 }
 
-fn remember_miss(uri: &str, archive: Option<ArchiveIdentity>, miss: Miss) {
+fn remember_miss(uri: &str, archive: Option<FileStamp>, miss: Miss) {
     let retry_at = (miss == Miss::Transient).then(|| Instant::now() + RETRY_AFTER);
     insert_bounded(
         &mut misses().lock().unwrap(),
@@ -499,7 +481,7 @@ fn remember_miss(uri: &str, archive: Option<ArchiveIdentity>, miss: Miss) {
 /// A copy known to be intact, and the state it was verified in.
 #[derive(Clone, Copy, Debug)]
 struct Verified {
-    archive: ArchiveIdentity,
+    archive: FileStamp,
     size: u64,
     crc: u32,
     stamp: FileStamp,
@@ -510,7 +492,7 @@ fn verified() -> &'static Mutex<HashMap<PathBuf, Verified>> {
     VERIFIED.get_or_init(Default::default)
 }
 
-fn mark_verified(target: &Path, archive: ArchiveIdentity, size: u64, crc: u32) {
+fn mark_verified(target: &Path, archive: FileStamp, size: u64, crc: u32) {
     let Some(stamp) = FileStamp::of(target) else {
         return;
     };
@@ -541,7 +523,7 @@ fn insert_bounded<K: Eq + std::hash::Hash, V>(
 }
 
 /// Check the cached copy's contents when its file stamp or archive identity changes.
-fn is_verified_copy(target: &Path, archive: ArchiveIdentity, size: u64, crc: u32) -> bool {
+fn is_verified_copy(target: &Path, archive: FileStamp, size: u64, crc: u32) -> bool {
     let Some(stamp) = FileStamp::of(target) else {
         return false;
     };
@@ -741,6 +723,37 @@ mod tests {
 
         materialize_uri(&uri, &root).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "class B {}");
+        remove_dir(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_an_archive_with_the_same_size_and_mtime_refreshes_sources() {
+        let dir = temp_dir("same-metadata");
+        let root = dir.join("cache");
+        let archive = dir.join("src.zip");
+        let replacement = dir.join("new.zip");
+        let entry = "a/B.java";
+        let uri = jar_uri(&archive, entry);
+        make_zip(&archive, &[(entry, "class B { int x; }")]);
+        assert_eq!(
+            materialized_content(&uri, &root).as_deref(),
+            Some("class B { int x; }")
+        );
+
+        let old = fs::metadata(&archive).unwrap();
+        make_zip(&replacement, &[(entry, "class B { int y; }")]);
+        let file = File::options().write(true).open(&replacement).unwrap();
+        file.set_modified(old.modified().unwrap()).unwrap();
+        let new = file.metadata().unwrap();
+        assert_eq!(new.len(), old.len());
+        assert_eq!(new.modified().unwrap(), old.modified().unwrap());
+        fs::rename(&replacement, &archive).unwrap();
+
+        assert_eq!(
+            materialized_content(&uri, &root).as_deref(),
+            Some("class B { int y; }")
+        );
         remove_dir(&dir);
     }
 
@@ -953,7 +966,7 @@ mod tests {
         assert_eq!(message, before);
         assert!(is_known_miss(
             &jar_uri(&archive, "a/Missing.java"),
-            ArchiveIdentity::of(&archive)
+            FileStamp::of(&archive)
         ));
         remove_dir(&dir);
     }

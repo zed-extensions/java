@@ -11,7 +11,6 @@ use zed_extension_api::{
 use proxy_common::contract::JavaServer;
 
 use crate::{
-    downloadable::Downloadable,
     lsp::execute_command,
     util::{open_vsx_vsix_url, promote_staged, staging_path, with_download_status},
 };
@@ -32,9 +31,7 @@ pub fn prepare(
     .map_err(|error| {
         format!("JDTLS is not responding for this workspace. Check its launcher and language server log, then restart JDTLS: {error}")
     })?;
-    let mut test_runner = TestRunner;
-    let directory = test_runner.get_or_download(language_server_id, &None, worktree)?;
-    let (mut bundles, runner) = load_installation(&directory)?;
+    let (mut bundles, runner) = resolve_installation(language_server_id)?;
     if let Some(host) = host {
         let plugins = host.join("plugins");
         bundles.retain(|bundle| {
@@ -56,59 +53,32 @@ pub fn prepare(
     Ok(runner)
 }
 
-struct TestRunner;
-
-impl Downloadable for TestRunner {
-    const INSTALL_PATH: &'static str = "java-test";
-    const PINNED_VERSION: Option<&'static str> = Some(VERSION);
-
-    fn get_or_download(
-        &mut self,
-        language_server_id: &LanguageServerId,
-        _configuration: &Option<Value>,
-        worktree: &Worktree,
-    ) -> zed::Result<PathBuf> {
-        match self.find_local() {
-            Some(path) => Ok(path),
-            None => self.download(VERSION, language_server_id, worktree),
-        }
+fn resolve_installation(
+    language_server_id: &LanguageServerId,
+) -> zed::Result<(Vec<String>, String)> {
+    let prefix = std::env::current_dir()
+        .map_err(|error| error.to_string())?
+        .join("java-test");
+    let directory = prefix.join(VERSION);
+    if let Ok(installation) = load_installation(&directory) {
+        return Ok(installation);
     }
 
-    fn find_local(&self) -> Option<PathBuf> {
-        let directory = std::env::current_dir()
-            .ok()?
-            .join(Self::INSTALL_PATH)
-            .join(VERSION);
-        load_installation(&directory).ok().map(|_| directory)
-    }
-
-    fn download(
-        &mut self,
-        version: &str,
-        language_server_id: &LanguageServerId,
-        _worktree: &Worktree,
-    ) -> zed::Result<PathBuf> {
-        let prefix = std::env::current_dir()
-            .map_err(|error| error.to_string())?
-            .join(Self::INSTALL_PATH);
-        let directory = prefix.join(version);
-        let staging = staging_path(&prefix, version)?;
-        let url = open_vsx_vsix_url("vscjava", "vscode-java-test", version);
-        let installed = with_download_status(language_server_id, || {
-            zed::download_file(&url, &staging.to_string_lossy(), DownloadedFileType::Zip).map_err(
-                |error| format!("Failed to install Java Test Runner {version}: {error}"),
-            )?;
-            promote_staged(
-                &staging,
-                &directory,
-                |path| load_installation(path).is_ok(),
-                "Java Test Runner",
-            )
-        });
-        let _ = fs::remove_dir_all(&staging);
-        installed?;
-        Ok(directory)
-    }
+    let staging = staging_path(&prefix, VERSION)?;
+    let url = open_vsx_vsix_url("vscjava", "vscode-java-test", VERSION);
+    let installed = with_download_status(language_server_id, || {
+        zed::download_file(&url, &staging.to_string_lossy(), DownloadedFileType::Zip)
+            .map_err(|error| format!("Failed to install Java Test Runner {VERSION}: {error}"))?;
+        promote_staged(
+            &staging,
+            &directory,
+            |path| load_installation(path).is_ok(),
+            "Java Test Runner",
+        )
+    });
+    let _ = fs::remove_dir_all(&staging);
+    installed?;
+    load_installation(&directory)
 }
 
 fn load_installation(directory: &std::path::Path) -> zed::Result<(Vec<String>, String)> {

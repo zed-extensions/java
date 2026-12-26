@@ -15,6 +15,32 @@ use crate::{
 
 const INSTALL_PATH: &str = "gradle-ls";
 const SUPPORTED_VERSION: &str = "3.18.0";
+// The bridge launches a main class from each of these jars.
+const SERVER_JARS: [&str; 2] = ["gradle-language-server.jar", "gradle-server.jar"];
+
+pub(super) fn classpath_jars(lib: &Path) -> zed::Result<Vec<PathBuf>> {
+    let mut jars = Vec::new();
+    for entry in fs::read_dir(lib).map_err(|e| format!("Cannot read {}: {e}", lib.display()))? {
+        let path = entry
+            .map_err(|e| format!("Cannot read entry in {}: {e}", lib.display()))?
+            .path();
+        if path.extension().is_some_and(|ext| ext == "jar") && path.is_file() {
+            jars.push(path);
+        }
+    }
+    for name in SERVER_JARS {
+        if !jars
+            .iter()
+            .any(|p| p.file_name().is_some_and(|file| file == name))
+        {
+            return Err(format!(
+                "Missing Gradle server JAR: {}",
+                lib.join(name).display()
+            ));
+        }
+    }
+    Ok(jars)
+}
 
 pub struct GradleLs;
 
@@ -37,7 +63,7 @@ impl Downloadable for GradleLs {
         let prefix = Path::new(INSTALL_PATH);
         let version_dir = prefix.join(version);
         let lib_dir = version_dir.join("lib");
-        if lib_dir.is_dir() {
+        if classpath_jars(&lib_dir).is_ok() {
             return Ok(version_dir);
         }
 
@@ -56,7 +82,7 @@ impl Downloadable for GradleLs {
             promote_staged(
                 &staging.join("extension").join("lib"),
                 &lib_dir,
-                Path::is_dir,
+                |lib| classpath_jars(lib).is_ok(),
                 "Gradle LS",
             )
         });
@@ -70,7 +96,9 @@ impl Downloadable for GradleLs {
 
 fn find_supported_installation(install_path: &Path) -> Option<PathBuf> {
     let version_dir = install_path.join(SUPPORTED_VERSION);
-    version_dir.join("lib").is_dir().then_some(version_dir)
+    classpath_jars(&version_dir.join("lib"))
+        .ok()
+        .map(|_| version_dir)
 }
 
 #[cfg(test)]
@@ -89,6 +117,29 @@ mod tests {
 
         let supported = install_path.join(SUPPORTED_VERSION);
         std::fs::create_dir_all(supported.join("lib")).unwrap();
+        assert_eq!(find_supported_installation(&install_path), None);
+        let lib = supported.join("lib");
+        fs::write(lib.join(SERVER_JARS[0]), []).unwrap();
+        fs::create_dir(lib.join(SERVER_JARS[1])).unwrap();
+        assert!(classpath_jars(&lib).is_err());
+
+        let staging = install_path.join("staging");
+        fs::create_dir(&staging).unwrap();
+        for jar in SERVER_JARS.into_iter().chain(["extra.jar"]) {
+            fs::write(staging.join(jar), []).unwrap();
+        }
+        promote_staged(
+            &staging,
+            &lib,
+            |lib| classpath_jars(lib).is_ok(),
+            "Gradle LS",
+        )
+        .unwrap();
+        assert!(
+            classpath_jars(&lib)
+                .unwrap()
+                .contains(&lib.join("extra.jar"))
+        );
         assert_eq!(find_supported_installation(&install_path), Some(supported));
 
         std::fs::remove_dir_all(install_path).unwrap();

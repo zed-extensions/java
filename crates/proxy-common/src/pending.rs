@@ -1,20 +1,13 @@
 use serde_json::Value;
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Mutex,
-};
+use std::{collections::HashMap, sync::Mutex};
 
 use tokio::sync::oneshot;
 
 #[derive(Default)]
 pub struct PendingResponses {
-    state: Mutex<State>,
-}
-
-#[derive(Default)]
-struct State {
-    pending: HashMap<Value, oneshot::Sender<Value>>,
-    owned: HashSet<Value>,
+    /// A dispatched request keeps its ID after the receiver goes away so that its
+    /// eventual reply is consumed locally.
+    replies: Mutex<HashMap<Value, Option<oneshot::Sender<Value>>>>,
 }
 
 impl PendingResponses {
@@ -24,7 +17,7 @@ impl PendingResponses {
 
     /// Includes dispatched requests whose caller has already timed out.
     pub fn has_owned_ids(&self) -> bool {
-        !self.state.lock().unwrap().owned.is_empty()
+        !self.replies.lock().unwrap().is_empty()
     }
 
     pub async fn request(
@@ -58,12 +51,10 @@ impl PendingResponses {
         };
         started.close();
         let dispatched = started.try_recv().is_ok();
-        {
-            let mut state = self.state.lock().unwrap();
-            state.pending.remove(&id);
-            if !dispatched {
-                state.owned.remove(&id);
-            }
+        if dispatched {
+            self.cancel(&id);
+        } else {
+            self.replies.lock().unwrap().remove(&id);
         }
         if dispatched && matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::Interrupted) {
             writer.cancel(&id);
@@ -73,16 +64,15 @@ impl PendingResponses {
 
     pub fn register(&self, id: Value) -> oneshot::Receiver<Value> {
         let (sender, receiver) = oneshot::channel();
-        let mut state = self.state.lock().unwrap();
-        state.owned.insert(id.clone());
-        state.pending.insert(id, sender);
+        self.replies.lock().unwrap().insert(id, Some(sender));
         receiver
     }
 
     /// Dropping the reply sender wakes the request so it can withdraw or cancel its frame.
     pub fn cancel(&self, id: &Value) {
-        let mut state = self.state.lock().unwrap();
-        state.pending.remove(id);
+        if let Some(sender) = self.replies.lock().unwrap().get_mut(id) {
+            *sender = None;
+        }
     }
 
     /// Returns true when the response belongs to the proxy and must not be
@@ -95,24 +85,17 @@ impl PendingResponses {
             return false;
         };
 
-        let (sender, owned) = {
-            let mut state = self.state.lock().unwrap();
-            let sender = state.pending.remove(id);
-            let owned = state.owned.remove(id);
-            (sender, owned)
+        let Some(sender) = self.replies.lock().unwrap().remove(id) else {
+            return false;
         };
         if let Some(sender) = sender {
             let _ = sender.send(message.clone());
-            return true;
         }
-
-        owned
+        true
     }
 
     pub fn clear(&self) {
-        let mut state = self.state.lock().unwrap();
-        state.pending.clear();
-        state.owned.clear();
+        self.replies.lock().unwrap().clear();
     }
 }
 

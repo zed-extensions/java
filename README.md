@@ -416,7 +416,7 @@ For **attach** configurations:
 
 ### Single-File Debugging
 
-If you're working a lot with single file debugging, you can use the following `debug.json` config instead:
+Use the main-method gutter action to debug the current file. To customize the build and invoke `javac` yourself, add this configuration to `.zed/debug.json`.
 
 ```jsonc
 [
@@ -437,10 +437,6 @@ If you're working a lot with single file debugging, you can use the following `d
   }
 ]
 ```
-
-This will compile and launch the debugger using the currently selected file as the entry point.
-Ideally, we would implement a run/debug option directly in the runnables (similar to how the Rust extension does it), which would allow you to easily start a debugging session without explicitly updating the entry point.
-Note that integrating the debugger with runnables is currently limited to core languages in Zed, so this is the best workaround for now.
 
 ## Launch Scripts (aka Tasks) in Windows
 
@@ -898,6 +894,7 @@ The project includes a `justfile` with common development tasks:
 | `just bridge-install` | Build release gradle-lsp-bridge and copy it to the extension workdir |
 | `just ext-build` | Build the WASM extension in release mode |
 | `just fmt` | Format all code (Rust + tree-sitter queries) |
+| `just test` | Run the extension and all native workspace tests (requires local sockets) |
 | `just clippy` | Run clippy on all crates |
 | `just lint` | Format and lint all code |
 | `just all` | Lint, build extension, and install all native binaries |

@@ -1,8 +1,4 @@
-use std::{
-    collections::HashMap,
-    env,
-    path::{Path, PathBuf},
-};
+use std::{collections::HashMap, env, path::PathBuf};
 
 use proxy_common::contract;
 use zed_extension_api::{
@@ -33,7 +29,12 @@ pub struct JdtlsServer {
     pub jdk: Jdk,
     pub debugger: Debugger,
     pub language_server_id: Option<LanguageServerId>,
-    test_bundle_hosts: HashMap<String, PathBuf>,
+    debug_workspaces: HashMap<String, WorktreeDebugger>,
+}
+
+pub struct WorktreeDebugger {
+    plugin: PathBuf,
+    pub test_bundle_host: Option<PathBuf>,
 }
 
 impl JdtlsServer {
@@ -43,14 +44,37 @@ impl JdtlsServer {
             lombok: Lombok,
             proxy: NativeBinary::JDTLS_PROXY,
             jdk: Jdk,
-            debugger: Debugger::new(),
+            debugger: Debugger,
             language_server_id: None,
-            test_bundle_hosts: HashMap::new(),
+            debug_workspaces: HashMap::new(),
         }
     }
 
-    pub fn test_bundle_host(&self, workspace: &str) -> Option<&Path> {
-        self.test_bundle_hosts.get(workspace).map(PathBuf::as_path)
+    pub fn worktree_debugger(&self, workspace: &str) -> Option<&WorktreeDebugger> {
+        self.debug_workspaces.get(workspace)
+    }
+
+    fn register_debugger(
+        &mut self,
+        workspace: String,
+        plugin: zed::Result<PathBuf>,
+        host: Option<PathBuf>,
+    ) {
+        match plugin {
+            Ok(plugin) => {
+                self.debug_workspaces.insert(
+                    workspace,
+                    WorktreeDebugger {
+                        plugin,
+                        test_bundle_host: host,
+                    },
+                );
+            }
+            Err(error) => {
+                self.debug_workspaces.remove(&workspace);
+                println!("Failed to resolve debugger for {workspace}: {error}");
+            }
+        }
     }
 }
 
@@ -143,19 +167,10 @@ impl LanguageServer for JdtlsServer {
             .binary_path(custom_proxy, language_server_id)
             .map_err(|err| format!("Failed to get proxy binary path: {err}"))?;
 
-        if let Err(err) =
-            self.debugger
-                .get_or_download(language_server_id, &configuration, worktree)
-        {
-            println!("Failed to download debugger: {err}");
-        };
-
-        let workspace = worktree.root_path();
-        if let Some(host) = test_bundle_host {
-            self.test_bundle_hosts.insert(workspace.clone(), host);
-        } else {
-            self.test_bundle_hosts.remove(&workspace);
-        }
+        let plugin = self
+            .debugger
+            .get_or_download(language_server_id, &configuration, worktree);
+        self.register_debugger(worktree.root_path(), plugin, test_bundle_host);
         self.language_server_id = Some(language_server_id.clone());
 
         Ok(zed::Command {
@@ -193,12 +208,9 @@ impl LanguageServer for JdtlsServer {
             .entry("resolveAdditionalTextEditsSupport")
             .or_insert(json!(true));
 
-        if self.debugger.plugin_path().is_some() {
-            return self
-                .debugger
-                .inject_plugin_into_options(Some(options))
-                .map(Some)
-                .map_err(|err| format!("Failed to inject debugger plugin into options: {err}"));
+        if let Some(debugger) = self.worktree_debugger(&worktree.root_path()) {
+            Debugger::inject_plugin_into_options(&debugger.plugin, &mut options)
+                .map_err(|err| format!("Failed to inject debugger plugin into options: {err}"))?;
         }
 
         Ok(Some(options))
@@ -388,5 +400,32 @@ impl LanguageServer for JdtlsServer {
             }
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod worktree_debugger_tests {
+    use super::*;
+
+    #[test]
+    fn worktrees_select_and_clear_bundles_independently() {
+        let mut server = JdtlsServer::new();
+        for (workspace, jar) in [("/a", "a.jar"), ("/b", "b.jar")] {
+            server.register_debugger(workspace.into(), Ok(jar.into()), Some(workspace.into()));
+        }
+        for (workspace, jar) in [("/a", "a.jar"), ("/b", "b.jar")] {
+            let bundle = server.worktree_debugger(workspace).unwrap();
+            assert_eq!(bundle.plugin, PathBuf::from(jar));
+            assert_eq!(
+                bundle.test_bundle_host.as_deref(),
+                Some(std::path::Path::new(workspace))
+            );
+        }
+        server.register_debugger("/b".into(), Err("unavailable".into()), None);
+        assert!(server.worktree_debugger("/b").is_none());
+        assert_eq!(
+            server.worktree_debugger("/a").unwrap().plugin,
+            PathBuf::from("a.jar")
+        );
     }
 }

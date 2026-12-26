@@ -46,6 +46,10 @@ fmt:
 clippy:
     cargo clippy --workspace --all-targets --fix --allow-dirty
 
+# Test the extension and all native workspace crates
+test:
+    cargo test --locked --workspace
+
 # Format and clippy all code
 lint: fmt clippy
 

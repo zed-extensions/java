@@ -242,15 +242,6 @@ impl DecompileCoordinator {
             .remove(&token)
     }
 
-    pub fn is_canceled(&self, token: u64) -> bool {
-        self.inner
-            .state
-            .lock()
-            .unwrap()
-            .canceled_jobs
-            .contains(&token)
-    }
-
     pub async fn shutdown(&self) {
         let queued = {
             let mut state = self.inner.state.lock().unwrap();

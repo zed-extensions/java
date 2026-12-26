@@ -20,10 +20,17 @@ It's  a temporary workaround until `zed_extension_api`
 provides the ability to send LSP requests directly.
  */
 
+/// java-debug returns the module path first and the classpath second.
+#[derive(Deserialize)]
+pub struct ResolvedClassPath {
+    pub module_paths: Vec<String>,
+    pub class_paths: Vec<String>,
+}
+
 pub fn resolve_class_path(
     workspace: &str,
     args: Vec<Option<String>>,
-) -> zed::Result<Vec<Vec<String>>> {
+) -> zed::Result<ResolvedClassPath> {
     execute_command(
         JavaServer::Jdtls,
         workspace,

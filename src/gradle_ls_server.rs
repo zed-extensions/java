@@ -1,4 +1,4 @@
-use std::{env, fs};
+use std::env;
 
 use zed_extension_api::{
     self as zed, CodeLabel, CodeLabelSpan, LanguageServerId, Os, Worktree, current_platform,
@@ -9,7 +9,7 @@ use zed_extension_api::{
 use crate::{
     config::{get_gradle_bridge_path, get_java_home, lsp_initialization_options, lsp_settings},
     downloadable::Downloadable,
-    gradle_ls::GradleLs,
+    gradle_ls::{GradleLs, classpath_jars},
     language_server::LanguageServer,
     native_binary::NativeBinary,
     util::{get_java_executable, path_to_string},
@@ -264,21 +264,9 @@ fn build_classpath(lib_path: &std::path::Path) -> zed::Result<String> {
         _ => ":",
     };
 
-    let entries: Vec<String> = fs::read_dir(lib_path)
-        .map_err(|err| format!("Failed to read lib directory {}: {err}", lib_path.display()))?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext == "jar")
-        })
-        .map(|path| path.to_string_lossy().to_string())
+    let entries: Vec<_> = classpath_jars(lib_path)?
+        .into_iter()
+        .map(|jar| jar.to_string_lossy().into_owned())
         .collect();
-
-    if entries.is_empty() {
-        return Err(format!("No JAR files found in {}", lib_path.display()));
-    }
-
     Ok(entries.join(separator))
 }
