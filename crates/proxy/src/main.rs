@@ -50,32 +50,53 @@ impl TrackedRequest {
     }
 }
 
-type TrackedRequests = Arc<Mutex<HashMap<Value, TrackedRequest>>>;
-type ActiveRewrites = Arc<Mutex<HashMap<Value, u64>>>;
-type SharedSuppressedResponses = Arc<Mutex<HashSet<Value>>>;
-type LatestWorkspaceJob = Arc<Mutex<Option<u64>>>;
+/// Request retirement and receipt of a server reply must agree on who answers the editor.
+#[derive(Default)]
+struct Requests {
+    tracked: HashMap<Value, TrackedRequest>,
+    active: HashMap<Value, u64>,
+    suppressed: HashSet<Value>,
+    latest_workspace: Option<(Value, u64)>,
+}
+
+impl Requests {
+    fn clear_latest(&mut self, token: u64) {
+        if self
+            .latest_workspace
+            .as_ref()
+            .is_some_and(|(_, latest)| *latest == token)
+        {
+            self.latest_workspace = None;
+        }
+    }
+
+    fn finish_rewrite(&mut self, id: &Value, token: u64) -> bool {
+        if self.active.get(id) != Some(&token) {
+            return false;
+        }
+        self.active.remove(id);
+        self.clear_latest(token);
+        true
+    }
+}
+
+type SharedRequests = Arc<Mutex<Requests>>;
 
 use tokio::io::AsyncRead;
 
 struct StdinContext {
     writer: FrameWriter,
-    tracked: TrackedRequests,
-    active: ActiveRewrites,
+    requests: SharedRequests,
     jobs: Arc<AtomicU64>,
     decompile: DecompileCoordinator,
     output: FrameWriter,
-    suppressed: SharedSuppressedResponses,
-    latest_workspace: LatestWorkspaceJob,
 }
 
 struct StdoutContext {
     pending: Arc<PendingResponses>,
-    tracked: TrackedRequests,
-    active: ActiveRewrites,
+    requests: SharedRequests,
     decompile: DecompileCoordinator,
     output: FrameWriter,
-    suppressed: SharedSuppressedResponses,
-    latest_workspace: LatestWorkspaceJob,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,30 +132,21 @@ impl Backend for Jdtls {
 
         // Track requests whose responses may contain jdt:// URIs so they can be
         // intercepted and rewritten.
-        let tracked_ids: TrackedRequests = Arc::new(Mutex::new(HashMap::new()));
-        let active_rewrites: ActiveRewrites = Arc::new(Mutex::new(HashMap::new()));
-        let suppressed_responses = SharedSuppressedResponses::default();
-        let latest_workspace_job = Arc::new(Mutex::new(None::<u64>));
+        let requests = SharedRequests::default();
 
         let stdin_context = StdinContext {
             writer: writer.clone(),
-            tracked: Arc::clone(&tracked_ids),
-            active: Arc::clone(&active_rewrites),
+            requests: Arc::clone(&requests),
             jobs: Arc::clone(&job_counter),
             decompile: decompile.clone(),
             output: output.clone(),
-            suppressed: Arc::clone(&suppressed_responses),
-            latest_workspace: Arc::clone(&latest_workspace_job),
         };
 
         let stdout_context = StdoutContext {
             pending: Arc::clone(&pending),
-            tracked: Arc::clone(&tracked_ids),
-            active: Arc::clone(&active_rewrites),
+            requests: Arc::clone(&requests),
             decompile: decompile.clone(),
             output: output.clone(),
-            suppressed: Arc::clone(&suppressed_responses),
-            latest_workspace: Arc::clone(&latest_workspace_job),
         };
         Routers {
             input: Box::pin(run_zed_input(stdin_context)),
@@ -213,7 +225,7 @@ async fn route_zed_message(context: &StdinContext, raw: &[u8]) -> InputRoute {
     }
     // An ID in a notification payload must not turn it into an editor request.
     if message.get("id").is_some() {
-        track_zed_request(context, &message);
+        track_zed_request(context, &message).await;
     } else if is_decompiled_document_notification(&message) {
         return InputRoute::Consumed;
     }
@@ -261,62 +273,64 @@ async fn route_zed_cancellation(context: &StdinContext, message: &Value) -> Inpu
     let Some(id) = message.pointer("/params/id") else {
         return InputRoute::Forward;
     };
-    let already_suppressed = context.suppressed.lock().unwrap().contains(id);
-    let (tracked, active_token) =
-        take_request_for_cancellation(&context.tracked, &context.active, id);
-    if let Some(request) = tracked {
-        clear_latest_workspace(&context.latest_workspace, request.token);
-    }
-    let handled_locally = active_token.is_some();
-    if let Some(token) = active_token {
-        clear_latest_workspace(&context.latest_workspace, token);
+    {
+        let mut requests = context.requests.lock().unwrap();
+        if requests.suppressed.contains(id) {
+            return InputRoute::Consumed;
+        }
+        if let Some(request) = requests.tracked.remove(id) {
+            requests.clear_latest(request.token);
+            return InputRoute::Forward;
+        }
+        let Some(token) = requests.active.remove(id) else {
+            return InputRoute::Forward;
+        };
+        requests.clear_latest(token);
         context.decompile.cancel(token);
-        let _ = context.output.send_value(&request_canceled(id)).await;
     }
-
-    if handled_locally || already_suppressed {
-        InputRoute::Consumed
-    } else {
-        InputRoute::Forward
-    }
+    let _ = context.output.send_value(&request_canceled(id)).await;
+    InputRoute::Consumed
 }
 
-fn track_zed_request(context: &StdinContext, message: &Value) {
+async fn track_zed_request(context: &StdinContext, message: &Value) {
     let token = context.jobs.fetch_add(1, Ordering::Relaxed);
     let Some((id, request)) = tracked_request_for(message, token) else {
         return;
     };
-    if request.method == "workspace/symbol" {
-        supersede_workspace_job(context, token);
-    }
-
-    let (previous, active_token) = {
-        let mut tracked = context.tracked.lock().unwrap();
-        let mut active = context.active.lock().unwrap();
-        let previous = tracked.insert(id.clone(), request);
-        let active_token = active.remove(&id);
-        (previous, active_token)
+    let retired = {
+        let mut requests = context.requests.lock().unwrap();
+        let retired = if request.method == "workspace/symbol" {
+            let previous = requests.latest_workspace.replace((id.clone(), token));
+            previous.and_then(|(id, previous_token)| {
+                if requests
+                    .tracked
+                    .get(&id)
+                    .is_some_and(|r| r.token == previous_token)
+                {
+                    requests.tracked.remove(&id);
+                    requests.suppressed.insert(id.clone());
+                    context.writer.cancel(&id);
+                } else if requests.finish_rewrite(&id, previous_token) {
+                    context.decompile.cancel(previous_token);
+                } else {
+                    return None;
+                }
+                Some(id)
+            })
+        } else {
+            None
+        };
+        if let Some(previous) = requests.tracked.insert(id.clone(), request) {
+            requests.clear_latest(previous.token);
+        }
+        if let Some(active) = requests.active.remove(&id) {
+            requests.clear_latest(active);
+            context.decompile.cancel(active);
+        }
+        retired
     };
-    if let Some(previous) = previous {
-        clear_latest_workspace(&context.latest_workspace, previous.token);
-    }
-    if let Some(active_token) = active_token {
-        context.decompile.cancel(active_token);
-    }
-}
-
-fn supersede_workspace_job(context: &StdinContext, token: u64) {
-    let previous = context.latest_workspace.lock().unwrap().replace(token);
-    let Some(previous) = previous else {
-        return;
-    };
-    let (suppressed, active) = retire_request_token(&context.tracked, &context.active, previous);
-    if let Some(id) = suppressed {
-        context.suppressed.lock().unwrap().insert(id.clone());
-        context.writer.cancel(&id);
-    }
-    if active {
-        context.decompile.cancel(previous);
+    if let Some(id) = retired {
+        let _ = context.output.send_value(&request_canceled(&id)).await;
     }
 }
 
@@ -336,11 +350,11 @@ async fn run_jdtls_output(reader: impl AsyncRead + Unpin, context: StdoutContext
 
 async fn route_jdtls_message(context: &StdoutContext, raw: Vec<u8>) -> OutputRoute {
     // A reply can only need routing after its request has been registered.
-    if (context.tracked.lock().unwrap().is_empty()
-        && context.suppressed.lock().unwrap().is_empty()
-        && !context.pending.has_owned_ids())
-        || !raw_has_id(&raw)
-    {
+    let has_editor_requests = {
+        let requests = context.requests.lock().unwrap();
+        !requests.tracked.is_empty() || !requests.suppressed.is_empty()
+    };
+    if (!has_editor_requests && !context.pending.has_owned_ids()) || !raw_has_id(&raw) {
         return OutputRoute::Raw(raw);
     }
     let Some(message) = parse_lsp_content(&raw) else {
@@ -352,32 +366,34 @@ async fn route_jdtls_message(context: &StdoutContext, raw: Vec<u8>) -> OutputRou
     if context.pending.route(&message) {
         return OutputRoute::Consumed;
     }
-    if message
-        .get("id")
-        .is_some_and(|id| context.suppressed.lock().unwrap().remove(id))
-    {
-        return OutputRoute::Consumed;
-    }
     let Some(id) = message.get("id").cloned() else {
         return OutputRoute::Raw(raw);
     };
-    let request = context.tracked.lock().unwrap().get(&id).cloned();
-    let Some(request) = request else {
-        return OutputRoute::Raw(raw);
+    let (request, rewrite) = {
+        let mut requests = context.requests.lock().unwrap();
+        if requests.suppressed.remove(&id) {
+            return OutputRoute::Consumed;
+        }
+        let Some(request) = requests.tracked.remove(&id) else {
+            return OutputRoute::Raw(raw);
+        };
+        // Escaped JSON can spell part of the jdt: scheme with Unicode escapes.
+        let rewrite = message.get("error").is_none()
+            && request.rewrite != RewriteKind::Completion
+            && (contains_subslice(&raw, b"jdt:") || contains_subslice(&raw, br"\u"));
+        if rewrite {
+            requests.active.insert(id.clone(), request.token);
+        } else {
+            requests.clear_latest(request.token);
+        }
+        (request, rewrite)
     };
+    if rewrite {
+        return queue_rewrite_response(context, message, id, request).await;
+    }
 
-    route_tracked_response(context, raw, message, id, request).await
-}
-
-async fn route_tracked_response(
-    context: &StdoutContext,
-    raw: Vec<u8>,
-    mut message: Value,
-    id: Value,
-    request: TrackedRequest,
-) -> OutputRoute {
+    let mut message = message;
     if let Some(fallback) = completion_resolve_fallback(&message, &request) {
-        remove_tracked_request(&context.tracked, &id, request.token);
         if should_log_completion_fallback() {
             lsp_warn!(
                 "JDTLS completion resolution failed with -32603; \
@@ -388,37 +404,24 @@ async fn route_tracked_response(
         return OutputRoute::Value(fallback);
     }
     if message.get("error").is_some() {
-        remove_tracked_request(&context.tracked, &id, request.token);
-        clear_latest_workspace(&context.latest_workspace, request.token);
         return OutputRoute::Raw(raw);
     }
     if request.rewrite == RewriteKind::Completion {
-        remove_tracked_request(&context.tracked, &id, request.token);
         return if process_completions(&mut message) {
             OutputRoute::Value(message)
         } else {
             OutputRoute::Raw(raw)
         };
     }
-    // A Unicode escape can spell part of the scheme; the colon also matches escaped slashes.
-    if !contains_subslice(&raw, b"jdt:") && !contains_subslice(&raw, br"\u") {
-        remove_tracked_request(&context.tracked, &id, request.token);
-        clear_latest_workspace(&context.latest_workspace, request.token);
-        return if request.method == "completionItem/resolve"
-            && sanitize_resolved_completion(&mut message)
-        {
-            OutputRoute::Value(message)
-        } else {
-            OutputRoute::Raw(raw)
-        };
+    if request.method == "completionItem/resolve" && sanitize_resolved_completion(&mut message) {
+        OutputRoute::Value(message)
+    } else {
+        OutputRoute::Raw(raw)
     }
-
-    queue_rewrite_response(context, raw, message, id, request).await
 }
 
 async fn queue_rewrite_response(
     context: &StdoutContext,
-    raw: Vec<u8>,
     message: Value,
     id: Value,
     request: TrackedRequest,
@@ -435,21 +438,13 @@ async fn queue_rewrite_response(
         Priority::Interactive
     };
     let deadline = tokio::time::Instant::now() + rewrite_timeout(&request.method);
-    let workspace_job = (request.method == "workspace/symbol")
-        .then(|| (Arc::clone(&context.latest_workspace), request.token));
-    if !activate_rewrite(&context.tracked, &context.active, &id, request.token) {
-        return OutputRoute::Raw(raw);
-    }
-    if context.decompile.is_canceled(request.token) {
-        context.active.lock().unwrap().remove(&id);
-        context.decompile.consume_cancellation(request.token);
-        clear_latest_workspace(&context.latest_workspace, request.token);
+    if context.decompile.consume_cancellation(request.token) {
         return OutputRoute::Consumed;
     }
 
     let token = request.token;
     let output = context.output.clone();
-    let active = Arc::clone(&context.active);
+    let requests = Arc::clone(&context.requests);
     let completion_coordinator = context.decompile.clone();
     let job = RewriteJob {
         token,
@@ -462,13 +457,10 @@ async fn queue_rewrite_response(
                 if sanitize_completion {
                     sanitize_resolved_completion(&mut message);
                 }
-                let owns_response = active.lock().unwrap().remove(&id) == Some(token);
+                let owns_response = requests.lock().unwrap().finish_rewrite(&id, token);
                 completion_coordinator.consume_cancellation(token);
                 if owns_response {
                     let _ = output.send_value(&message).await;
-                }
-                if let Some((latest, token)) = workspace_job {
-                    clear_latest_workspace(&latest, token);
                 }
             })
         }),
@@ -484,13 +476,6 @@ async fn queue_rewrite_response(
 
 // --- Utilities ---
 
-fn clear_latest_workspace(latest: &Mutex<Option<u64>>, token: u64) {
-    let mut latest = latest.lock().unwrap();
-    if *latest == Some(token) {
-        *latest = None;
-    }
-}
-
 fn request_canceled(id: &Value) -> Value {
     json!({
         "jsonrpc": "2.0",
@@ -500,61 +485,6 @@ fn request_canceled(id: &Value) -> Value {
             "message": "Request cancelled."
         }
     })
-}
-
-fn take_request_for_cancellation(
-    tracked: &Mutex<HashMap<Value, TrackedRequest>>,
-    active: &Mutex<HashMap<Value, u64>>,
-    id: &Value,
-) -> (Option<TrackedRequest>, Option<u64>) {
-    let mut tracked = tracked.lock().unwrap();
-    let mut active = active.lock().unwrap();
-    (tracked.remove(id), active.remove(id))
-}
-
-fn retire_request_token(
-    tracked: &Mutex<HashMap<Value, TrackedRequest>>,
-    active: &Mutex<HashMap<Value, u64>>,
-    token: u64,
-) -> (Option<Value>, bool) {
-    let mut tracked = tracked.lock().unwrap();
-    let mut active = active.lock().unwrap();
-    let tracked_id = tracked
-        .iter()
-        .find_map(|(id, request)| (request.token == token).then(|| id.clone()));
-    if let Some(id) = &tracked_id {
-        tracked.remove(id);
-    }
-    let active_id = active
-        .iter()
-        .find_map(|(id, active_token)| (*active_token == token).then(|| id.clone()));
-    if let Some(id) = &active_id {
-        active.remove(id);
-    }
-    (tracked_id, active_id.is_some())
-}
-
-fn activate_rewrite(
-    tracked: &Mutex<HashMap<Value, TrackedRequest>>,
-    active: &Mutex<HashMap<Value, u64>>,
-    id: &Value,
-    token: u64,
-) -> bool {
-    let mut tracked = tracked.lock().unwrap();
-    let mut active = active.lock().unwrap();
-    if tracked.get(id).map(|request| request.token) != Some(token) {
-        return false;
-    }
-    tracked.remove(id);
-    active.insert(id.clone(), token);
-    true
-}
-
-fn remove_tracked_request(tracked: &Mutex<HashMap<Value, TrackedRequest>>, id: &Value, token: u64) {
-    let mut tracked = tracked.lock().unwrap();
-    if tracked.get(id).map(|request| request.token) == Some(token) {
-        tracked.remove(id);
-    }
 }
 
 fn should_log_completion_fallback() -> bool {
@@ -643,10 +573,7 @@ mod tests {
         writer: FrameWriter,
         jobs: Arc<AtomicU64>,
         pending: Arc<PendingResponses>,
-        tracked: TrackedRequests,
-        active: ActiveRewrites,
-        suppressed: SharedSuppressedResponses,
-        latest_workspace: LatestWorkspaceJob,
+        requests: SharedRequests,
         decompile: DecompileCoordinator,
         output: FrameWriter,
     }
@@ -664,10 +591,7 @@ mod tests {
                 writer,
                 jobs: Arc::new(AtomicU64::new(1)),
                 pending,
-                tracked: Arc::new(Mutex::new(HashMap::new())),
-                active: Arc::new(Mutex::new(HashMap::new())),
-                suppressed: SharedSuppressedResponses::default(),
-                latest_workspace: Arc::new(Mutex::new(None)),
+                requests: SharedRequests::default(),
                 decompile,
                 output: FrameWriter::start(tokio::io::sink()).0,
             }
@@ -676,25 +600,19 @@ mod tests {
         fn stdin_context(&self) -> StdinContext {
             StdinContext {
                 writer: self.writer.clone(),
-                tracked: Arc::clone(&self.tracked),
-                active: Arc::clone(&self.active),
+                requests: Arc::clone(&self.requests),
                 jobs: Arc::clone(&self.jobs),
                 decompile: self.decompile.clone(),
                 output: self.output.clone(),
-                suppressed: Arc::clone(&self.suppressed),
-                latest_workspace: Arc::clone(&self.latest_workspace),
             }
         }
 
         fn stdout_context(&self) -> StdoutContext {
             StdoutContext {
                 pending: Arc::clone(&self.pending),
-                tracked: Arc::clone(&self.tracked),
-                active: Arc::clone(&self.active),
+                requests: Arc::clone(&self.requests),
                 decompile: self.decompile.clone(),
                 output: self.output.clone(),
-                suppressed: Arc::clone(&self.suppressed),
-                latest_workspace: Arc::clone(&self.latest_workspace),
             }
         }
     }
@@ -728,7 +646,7 @@ mod tests {
             route_zed_message(&context, &frame(&hover)).await,
             InputRoute::Consumed
         );
-        assert!(fixture.tracked.lock().unwrap().is_empty());
+        assert!(fixture.requests.lock().unwrap().tracked.is_empty());
     }
 
     #[tokio::test]
@@ -747,7 +665,7 @@ mod tests {
             InputRoute::Forward
         );
         assert_eq!(
-            fixture.tracked.lock().unwrap().get(&json!(7)),
+            fixture.requests.lock().unwrap().tracked.get(&json!(7)),
             Some(&TrackedRequest::new(
                 1,
                 "textDocument/definition",
@@ -765,7 +683,7 @@ mod tests {
             route_zed_message(&context, &frame(&cancellation)).await,
             InputRoute::Forward
         );
-        assert!(fixture.tracked.lock().unwrap().is_empty());
+        assert!(fixture.requests.lock().unwrap().tracked.is_empty());
     }
 
     #[test]
@@ -859,7 +777,7 @@ mod tests {
     async fn stdout_router_returns_processed_completion_values() {
         let fixture = RoutingFixture::new();
         let context = fixture.stdout_context();
-        fixture.tracked.lock().unwrap().insert(
+        fixture.requests.lock().unwrap().tracked.insert(
             json!(9),
             TrackedRequest::new(1, "textDocument/completion", RewriteKind::Completion, None),
         );
@@ -883,7 +801,7 @@ mod tests {
                 }]
             }))
         );
-        assert!(fixture.tracked.lock().unwrap().is_empty());
+        assert!(fixture.requests.lock().unwrap().tracked.is_empty());
     }
 
     #[tokio::test]
@@ -902,9 +820,10 @@ mod tests {
 
         let suppressed_id = json!("superseded-request");
         fixture
-            .suppressed
+            .requests
             .lock()
             .unwrap()
+            .suppressed
             .insert(suppressed_id.clone());
         let server_request =
             frame(&json!({"id": suppressed_id, "method": "workspace/configuration"}));
@@ -918,9 +837,10 @@ mod tests {
             OutputRoute::Consumed
         );
         assert!(!fixture
-            .suppressed
+            .requests
             .lock()
             .unwrap()
+            .suppressed
             .contains(&json!("superseded-request")));
     }
 
@@ -938,14 +858,14 @@ mod tests {
             ("textDocument/completion", json!([{"label":"A","kind":7}])),
             ("completionItem/resolve", json!({"label":"A"})),
         ] {
-            track_zed_request(&input, &json!({"id":1, "method":method}));
+            track_zed_request(&input, &json!({"id":1, "method":method})).await;
             let raw = frame(&json!({"id":1,"result":result}));
             assert_eq!(
                 route_jdtls_message(&output, raw.clone()).await,
                 OutputRoute::Raw(raw)
             );
-            assert!(fixture.tracked.lock().unwrap().is_empty());
-            assert!(output.latest_workspace.lock().unwrap().is_none());
+            assert!(fixture.requests.lock().unwrap().tracked.is_empty());
+            assert!(output.requests.lock().unwrap().latest_workspace.is_none());
         }
     }
 
@@ -954,14 +874,14 @@ mod tests {
         let fixture = RoutingFixture::new();
         let input = fixture.stdin_context();
         let output = fixture.stdout_context();
-        track_zed_request(&input, &json!({"id":2,"method":"textDocument/definition"}));
+        track_zed_request(&input, &json!({"id":2,"method":"textDocument/definition"})).await;
         let body = r#"{"id":2,"result":{"uri":"\u006adt:\/\/contents/A.class"}}"#;
         let raw = format!("Content-Length: {}\r\n\r\n{body}", body.len()).into_bytes();
         assert_eq!(
             route_jdtls_message(&output, raw).await,
             OutputRoute::Consumed
         );
-        assert!(fixture.tracked.lock().unwrap().is_empty());
+        assert!(fixture.requests.lock().unwrap().tracked.is_empty());
         fixture.decompile.shutdown().await;
     }
 
@@ -1077,34 +997,56 @@ mod tests {
         );
     }
 
-    #[test]
-    fn activating_rewrite_moves_request_atomically() {
-        let id = json!(9);
-        let tracked = Mutex::new(HashMap::from([(
-            id.clone(),
-            TrackedRequest::new(44, "textDocument/definition", RewriteKind::Locations, None),
-        )]));
-        let active = Mutex::new(HashMap::new());
-
-        assert!(activate_rewrite(&tracked, &active, &id, 44));
-        assert!(tracked.lock().unwrap().is_empty());
-        assert_eq!(active.lock().unwrap().get(&id), Some(&44));
+    #[tokio::test]
+    async fn superseded_search_cancels_the_unanswered_request() {
+        check_superseded_search(false).await;
     }
 
-    #[test]
-    fn retiring_tracked_request_returns_id_for_late_suppression() {
-        let id = json!("workspace-1");
-        let tracked = Mutex::new(HashMap::from([(
-            id.clone(),
-            TrackedRequest::new(45, "workspace/symbol", RewriteKind::Locations, None),
-        )]));
-        let active = Mutex::new(HashMap::new());
+    #[tokio::test]
+    async fn superseded_search_cancels_the_active_rewrite() {
+        check_superseded_search(true).await;
+    }
 
+    async fn check_superseded_search(already_rewriting: bool) {
+        let mut fixture = RoutingFixture::new();
+        let (writer, reader) = tokio::io::duplex(4096);
+        fixture.output = FrameWriter::start(writer).0;
+        let input = fixture.stdin_context();
+        let output = fixture.stdout_context();
+        let old = json!(101);
+        track_zed_request(&input, &json!({"id":old,"method":"workspace/symbol"})).await;
+        if already_rewriting {
+            let result = json!([{"name":"A","location":{"uri":"jdt://contents/A.class"}}]);
+            assert_eq!(
+                route_jdtls_message(&output, frame(&json!({"id":old,"result":result}))).await,
+                OutputRoute::Consumed
+            );
+            let requests = fixture.requests.lock().unwrap();
+            assert!(requests.tracked.is_empty());
+            assert_eq!(requests.active.get(&old), Some(&1));
+        }
+        track_zed_request(&input, &json!({"id":102,"method":"workspace/symbol"})).await;
+        if already_rewriting {
+            assert!(!fixture.requests.lock().unwrap().finish_rewrite(&old, 1));
+        } else {
+            assert_eq!(
+                route_jdtls_message(&output, frame(&json!({"id":old,"result":[]}))).await,
+                OutputRoute::Consumed
+            );
+        }
+        let current = frame(&json!({"id":102,"result":[]}));
         assert_eq!(
-            retire_request_token(&tracked, &active, 45),
-            (Some(id), false)
+            route_jdtls_message(&output, current.clone()).await,
+            OutputRoute::Raw(current.clone())
         );
-        assert!(tracked.lock().unwrap().is_empty());
+        fixture.output.send_raw(current.clone()).await.unwrap();
+        let mut editor = AsyncLspReader::new(reader);
+        assert_eq!(
+            parse_lsp_content(&editor.read_message().await.unwrap().unwrap()),
+            Some(request_canceled(&old))
+        );
+        assert_eq!(editor.read_message().await.unwrap().unwrap(), current);
+        fixture.decompile.shutdown().await;
     }
 
     #[test]
@@ -1135,20 +1077,18 @@ mod tests {
         );
     }
 
-    #[test]
-    fn cancellation_removes_unanswered_tracking_state() {
+    #[tokio::test]
+    async fn cancellation_removes_unanswered_tracking_state() {
+        let fixture = RoutingFixture::new();
+        let input = fixture.stdin_context();
         let id = json!("hover-1");
-        let tracked = Mutex::new(HashMap::from([(
-            id.clone(),
-            TrackedRequest::new(46, "textDocument/hover", RewriteKind::Documentation, None),
-        )]));
-        let active = Mutex::new(HashMap::new());
-
-        let (request, active_token) = take_request_for_cancellation(&tracked, &active, &id);
-
-        assert_eq!(request.map(|request| request.token), Some(46));
-        assert_eq!(active_token, None);
-        assert!(tracked.lock().unwrap().is_empty());
+        track_zed_request(&input, &json!({"id":id,"method":"textDocument/hover"})).await;
+        assert_eq!(
+            route_zed_cancellation(&input, &json!({"params":{"id":id}})).await,
+            InputRoute::Forward
+        );
+        assert!(fixture.requests.lock().unwrap().tracked.is_empty());
+        fixture.decompile.shutdown().await;
     }
 
     #[test]
