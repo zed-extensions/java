@@ -32,7 +32,6 @@ pub struct JdtlsServer {
     pub proxy: NativeBinary,
     pub jdk: Jdk,
     pub debugger: Debugger,
-    pub cached_workspace: Option<String>,
     pub language_server_id: Option<LanguageServerId>,
     test_bundle_hosts: HashMap<String, PathBuf>,
 }
@@ -45,7 +44,6 @@ impl JdtlsServer {
             proxy: NativeBinary::JDTLS_PROXY,
             jdk: Jdk,
             debugger: Debugger::new(),
-            cached_workspace: None,
             language_server_id: None,
             test_bundle_hosts: HashMap::new(),
         }
@@ -158,7 +156,6 @@ impl LanguageServer for JdtlsServer {
         } else {
             self.test_bundle_hosts.remove(&workspace);
         }
-        self.cached_workspace = Some(workspace);
         self.language_server_id = Some(language_server_id.clone());
 
         Ok(zed::Command {

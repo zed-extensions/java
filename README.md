@@ -103,18 +103,20 @@ The extension requires `accept_eula` before downloading or starting the server. 
       "accept_eula": true,
 
       // Optional. Defaults shown in comments.
-      "data_sharing": "none",       // "none" | "anonymous" | "full"
+      "data_sharing": "none",       // "none" | "anonymous" | "test" | "full"
       "region": "europe",           // africa | americas | apac | china | europe | middle_east | oceania
       "jvm_args": ["-Xmx4g"],       // appended to IJ_JAVA_OPTIONS
       "license_file": "/path/to/license.key",        // INTELLIJ_SERVER_LICENSE_FILE
       "license_server": "https://license.example",   // JETBRAINS_LICENSE_SERVER (floating licenses)
+      // Extra CA certificates (PEM or DER) the server trusts, e.g. the
+      // private CA of a company license server or TLS proxy.
+      "ca_certificates": ["/path/to/company-ca.pem"],
       // Absolute parent directory for per-project server system directories
       // (<system_path>/intellij-<worktree-hash>; logs are in its system/log).
       // Indexes are kept separately under ~/Library/Caches/JetBrains/IntelliJServer (macOS).
       "system_path": "/path/to/intellij-system",     // default: <OS cache dir>
       "check_updates": "always",                     // same semantics as for JDTLS
       "intellij_server_path": "/path/to/intellij-server-root", // skip the managed download
-      "eula_hash": "…",                              // only needed with intellij_server_path, see below
 
       // Server settings use the VS Code extension's keys, either dotted or
       // nested (both forms are equivalent). Unset keys use VS Code's defaults.
@@ -130,51 +132,35 @@ The extension requires `accept_eula` before downloading or starting the server. 
 }
 ```
 
-**Licensing.** The VS Code extension activates licenses through its own UI, which Zed cannot show. Instead, provide a license key file through `license_file`, a floating license server through `license_server`, or activate it once from a terminal with the server's `license` command. The launcher is at `<server root>/bin/intellij-server`. The managed download lives in the extension work directory, for example `~/Library/Application Support/Zed/extensions/work/java/intellij/<version>/server` on macOS.
+**Licensing.** The VS Code extension activates licenses through its own UI, which Zed cannot show. Instead, provide a license key file through `license_file`, a floating license server through `license_server`, or activate it once from a terminal with the server's `license` command. The launcher is at `<server root>/bin/intellij-server`.
 
-**`intellij_server_path`** must point at the server root, the directory containing `bin/intellij-server` and `EULA.txt`. Zed extensions cannot read files outside their work directory, so with a custom path also set `eula_hash` to the first 16 hex digits of the SHA-256 of that `EULA.txt` (for example `shasum -a 256 EULA.txt | cut -c1-16`). `accept_eula: true` is still required.
+**Managed releases.** The extension selects the newest JetBrains release that Open VSX marks stable for your platform and stores it under `intellij/` in the extension work directory. On the first update from an older installer, it checks the stable release online and reuses the installed build if it matches. Offline launches use a previously confirmed stable build.
+
+**`intellij_server_path`** points at the server root, the directory containing `bin/intellij-server` and `EULA.txt`. With `accept_eula: true`, the native proxy reads that installation’s agreement and passes its hash to the launcher. This works for both custom and managed installations.
 
 **Library sources.** Go-to-definition into the JDK or a dependency opens its source: the extension's proxy extracts the file from the source archive (`src.zip`, `*-sources.jar`) into a read-only, per-user cache in the system temp directory (`intellij_library_sources-<uid>/`, or `intellij_library_sources/` on Windows), which the OS cleans up. Links in hover documentation open the target in Zed; JDK Javadoc pages not shipped in `src.zip` open in the online JDK documentation. Libraries without sources are not decompiled yet.
 
-**Debugging.** The IntelliJ server has its own debugger, exposed as three debug adapters named after its debug types (they need the `intellij` server running for the worktree): `intellij_jvm` (plain JVM launch, and attach), `intellij_gradle` (launch through Gradle) and `intellij_bazel` (launch through Bazel). In `.zed/debug.json`:
+**Debugging.** Keep the default `Java` debugger when switching language servers. Launch, attach, and the main-method and test gutter buttons use IntelliJ when it is the worktree’s only active Java server. If JDTLS and IntelliJ are both running, plain Java configurations use JDTLS.
+
+For an IntelliJ launch through Gradle or Bazel, set `tool` to `"gradle"` or `"bazel"`. Set `"tool": "java"` to explicitly use IntelliJ for a JVM launch or attach when both servers are running. In a saved IntelliJ launch, supply the fully qualified `mainClass` and use arrays for `args` and `vmArgs`. For attach, supply the JDWP `port`. The host defaults to `localhost`.
 
 ```jsonc
 [
   {
-    "label": "Debug App (IntelliJ)",
-    "adapter": "intellij_jvm",
+    "label": "Debug App",
+    "adapter": "Java",
     "request": "launch",
-    "mainClass": "example.App",     // required
-    "args": ["--verbose"],
-    "vmArgs": ["-Xmx1g"],
-    "cwd": "$ZED_WORKTREE_ROOT"    // relative paths resolve against the worktree
+    "mainClass": "example.App"
   },
   {
-    "label": "Debug App via Gradle (IntelliJ)",
-    "adapter": "intellij_gradle",
+    "label": "Debug App via Gradle",
+    "adapter": "Java",
     "request": "launch",
     "mainClass": "example.App",
-    "gradleArgs": ["--offline"]
-  },
-  {
-    "label": "Attach (IntelliJ)",
-    "adapter": "intellij_jvm",
-    "request": "attach",
-    "hostName": "localhost",
-    "port": 5005                   // JDWP port, required
+    "tool": "gradle",
+    "toolArgs": ["--offline"]
   }
 ]
-```
-
-To make the main-method and test gutter **debug** buttons use the IntelliJ debugger, select it for Java:
-
-```jsonc
-"languages": {
-  "Java": {
-    "language_servers": ["intellij", "!jdtls", "..."],
-    "debuggers": ["intellij_jvm"]
-  }
-}
 ```
 
 Test buttons are resolved through the server when the session starts: it finds the test at that line, compiles test sources, and launches IntelliJ's test runner (JUnit/TestNG) with the project's test class path. Test output appears in the debug console.
@@ -251,10 +237,9 @@ It then generates a launch configuration for the selected debug adapter.
 Neither step calls a language server, starts a debug session, or runs the task's
 shell command.
 
-The locator supports the `Java` (JDTLS) and `Metals` debug adapters. With either
-adapter selected, Java main-method gutter actions include `Debug: Run <class>`;
-no `.zed/debug.json` is required. Other adapters need their own configuration
-mapping.
+The locator supports the `Java` debugger with JDTLS or IntelliJ, and the
+`Metals` debugger. Each provides a `Debug: Run <class>` action in the gutter
+without a `.zed/debug.json` file.
 
 If you disable the built-in Java tasks and provide your own main-method task,
 add `"ZED_JAVA_RUNNABLE": "main"` to that task's `env` object to opt in. Its
@@ -278,9 +263,9 @@ Use the `Java` debug adapter with JDTLS enabled:
 
 The gutter scenario records `mainFile: "$ZED_FILE"`, where `$ZED_FILE` is the
 Java source file associated with the action, and a `mainClass` hint from the
-clicked class. The built-in task supplies this hint through
-`"ZED_JAVA_MAIN_CLASS": "$ZED_CUSTOM_java_class_name"`; custom tasks can opt in
-with the same metadata. When you start debugging, the adapter asks JDTLS to
+clicked class. The built-in task puts the package and class captures in
+`ZED_JAVA_MAIN_CLASS`. Custom tasks can supply a class name in the same variable.
+When you start debugging, the adapter asks JDTLS to
 resolve the main methods in that file and selects the matching class. It
 preserves the resolved fully qualified name and project identity, and builds
 before resolving the classpath and starting the session. A failed or cancelled

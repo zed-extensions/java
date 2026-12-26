@@ -158,7 +158,11 @@ pub fn expand_home_path(worktree: &Worktree, path: String) -> zed::Result<String
     })
 }
 
-fn expand_home(path: String, os: Os, home: impl FnOnce() -> Option<String>) -> zed::Result<String> {
+pub(crate) fn expand_home(
+    path: String,
+    os: Os,
+    home: impl FnOnce() -> Option<String>,
+) -> zed::Result<String> {
     if os == Os::Windows || (path != "~" && !path.starts_with("~/")) {
         return Ok(path);
     }

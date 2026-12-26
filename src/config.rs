@@ -99,7 +99,7 @@ pub fn is_absolute_data_directory(path: &str, os: Os) -> bool {
 }
 
 /// `path` if it is absolute on `os`; `setting` names it in the error.
-fn require_absolute(setting: &str, path: String, os: Os) -> Result<String, String> {
+pub(crate) fn require_absolute(setting: &str, path: String, os: Os) -> Result<String, String> {
     if is_absolute_data_directory(&path, os) {
         Ok(path)
     } else {
@@ -203,28 +203,6 @@ pub fn get_gradle_bridge_path(
     worktree: &Worktree,
 ) -> Option<String> {
     configured_path(configuration, worktree, "/gradle_bridge_path")
-}
-
-/// Root of a local `intellij-server` installation (the directory containing
-/// `bin/intellij-server`), overriding the downloaded one.
-pub fn get_intellij_server_path(
-    configuration: &Option<Value>,
-    worktree: &Worktree,
-) -> Option<String> {
-    configured_path(configuration, worktree, "/intellij_server_path")
-}
-
-/// Parent directory for the IntelliJ server's per-worktree system
-/// directories (`<parent>/intellij-<worktree hash>`). Must be absolute: each
-/// server locks its system directory, so it can never be shared between
-/// worktrees.
-pub fn get_intellij_system_directory(
-    configuration: &Option<Value>,
-    worktree: &Worktree,
-) -> Result<Option<String>, String> {
-    configured_path(configuration, worktree, "/system_path")
-        .map(|path| require_absolute("IntelliJ system_path", path, current_platform().0))
-        .transpose()
 }
 
 /// The string setting at `pointer`, with `~` expanded.

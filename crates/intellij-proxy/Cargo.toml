@@ -9,6 +9,7 @@ publish = false
 java-proxy.workspace = true
 proxy-common = { workspace = true, features = ["tokio"] }
 serde_json = "1"
+sha2 = "0.10.9"
 tokio = { version = "1", features = ["rt", "io-util", "macros", "net", "sync", "time"] }
 crc32fast = "1"
 percent-encoding = "2"

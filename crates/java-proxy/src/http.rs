@@ -1,5 +1,5 @@
 use crate::Backend;
-use proxy_common::contract::ProxyRequest;
+use proxy_common::contract::{ProxyRequest, PROXY_ID};
 use proxy_common::{FrameWriter, PendingResponses};
 use serde_json::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,23 +37,30 @@ fn timeout_for(request: &ProxyRequest) -> Duration {
 pub struct Channel {
     writer: FrameWriter,
     pending: Arc<PendingResponses>,
-    prefix: Arc<str>,
+    proxy_id: Arc<str>,
     next_id: Arc<AtomicU64>,
 }
 
 impl Channel {
-    pub(crate) fn new(writer: FrameWriter, pending: Arc<PendingResponses>, prefix: String) -> Self {
+    pub(crate) fn new(
+        writer: FrameWriter,
+        pending: Arc<PendingResponses>,
+        proxy_id: String,
+    ) -> Self {
         Self {
             writer,
             pending,
-            prefix: prefix.into(),
+            proxy_id: proxy_id.into(),
             next_id: Arc::new(AtomicU64::new(1)),
         }
     }
     pub async fn request(&self, request: ProxyRequest) -> Value {
+        if request.method == PROXY_ID {
+            return serde_json::json!({"result": &*self.proxy_id});
+        }
         let timeout = timeout_for(&request);
         let sequence = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let id = Value::String(format!("{}http-{sequence}", self.prefix));
+        let id = Value::String(format!("{}-proxy-http-{sequence}", self.proxy_id));
         match self
             .pending
             .request(
@@ -195,7 +202,7 @@ mod tests {
             let (writer, _) = FrameWriter::start(writer);
             let handler = tokio::spawn(handle_http(
                 server,
-                Channel::new(writer, pending.clone(), "test-".into()),
+                Channel::new(writer, pending.clone(), "test-project".into()),
                 |channel, request| async move { channel.request(request).await },
             ));
             let body = json!({ "method": method, "params": params }).to_string();
@@ -225,6 +232,12 @@ mod tests {
             assert!(headers.starts_with("HTTP/1.1 200 OK"));
             serde_json::from_str(body).unwrap()
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn proxy_identity_returns_the_worktree_registration_without_a_server_reply() {
+        let exchange = HttpExchange::start(PROXY_ID, Value::Null).await;
+        assert_eq!(exchange.finish().await, json!({ "result": "test-project" }));
     }
 
     #[tokio::test(start_paused = true)]
