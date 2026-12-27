@@ -1,12 +1,14 @@
 mod dap_relay;
 mod library_sources;
 mod navigation_links;
+mod project_reload;
 
 use java_proxy::{
     http::Channel,
     navigation_cache::{self, Foreign},
     Backend, Routers,
 };
+use project_reload::ProjectReload;
 use proxy_common::{
     contains_subslice,
     contract::{
@@ -63,12 +65,19 @@ impl Backend for Intellij {
         reader: tokio::process::ChildStdout,
         output: FrameWriter,
         pending: Arc<PendingResponses>,
-        _: String,
+        owned_id_prefix: String,
     ) -> Routers {
         library_sources::init_cache_root();
+        let reload = ProjectReload::new(
+            writer.clone(),
+            output.clone(),
+            pending.clone(),
+            &owned_id_prefix,
+        );
+        let input = run_input(tokio::io::stdin(), writer, output.clone(), reload.clone());
         Routers {
-            input: Box::pin(run_input(tokio::io::stdin(), writer, output.clone())),
-            output: tokio::spawn(run_output(reader, output, pending)),
+            input: Box::pin(input),
+            output: tokio::spawn(run_output(reader, output, pending, reload)),
             shutdown: Box::pin(std::future::ready(())),
         }
     }
@@ -127,7 +136,12 @@ fn result_port(response: &Value) -> Option<u16> {
         .filter(|&port| port != 0)
 }
 
-async fn run_input(reader: impl AsyncRead + Unpin, writer: FrameWriter, output: FrameWriter) {
+async fn run_input(
+    reader: impl AsyncRead + Unpin,
+    writer: FrameWriter,
+    output: FrameWriter,
+    reload: Arc<ProjectReload>,
+) {
     let mut reader = AsyncLspReader::new(reader);
     while let Ok(Some(raw)) = reader.read_message().await {
         let route = if contains_subslice(&raw, LIBRARY_SOURCES_DIR.as_bytes()) {
@@ -138,6 +152,7 @@ async fn run_input(reader: impl AsyncRead + Unpin, writer: FrameWriter, output: 
             route_intellij_input(raw)
         };
         let sent = match route {
+            IntellijInput::Forward(raw) if reload.intercept(&raw) => continue,
             IntellijInput::Forward(raw) => writer.write(raw).await,
             IntellijInput::Respond(response) => output.send_value(&response).await,
             IntellijInput::Drop => continue,
@@ -152,10 +167,12 @@ async fn run_output(
     reader: impl AsyncRead + Unpin,
     output: FrameWriter,
     pending: Arc<PendingResponses>,
+    reload: Arc<ProjectReload>,
 ) {
     let mut reader = AsyncLspReader::new(reader);
     let mut jobs = JoinSet::new();
     while let Ok(Some(raw)) = reader.read_message().await {
+        let raw = reload.for_editor(raw);
         let has_jar = contains_subslice(&raw, b"\"jar:");
         let has_link = navigation_links::may_contain_links(&raw);
         if has_jar || has_link || (pending.has_owned_ids() && raw_has_id(&raw)) {
@@ -285,6 +302,66 @@ mod tests {
     fn frame(message: &Value) -> Vec<u8> {
         encode_lsp(message).into_bytes()
     }
+
+    #[tokio::test]
+    async fn the_reload_is_offered_and_its_command_kept_from_the_server() {
+        let (to_server, server) = tokio::io::duplex(1 << 16);
+        let (to_editor, editor) = tokio::io::duplex(1 << 16);
+        let (writer, _writer_task) = FrameWriter::start(to_server);
+        let (output, _output_task) = FrameWriter::start(to_editor);
+        let mut server = AsyncLspReader::new(server);
+        let mut editor = AsyncLspReader::new(editor);
+        let pending = Arc::new(PendingResponses::new());
+        let reload =
+            ProjectReload::new(writer.clone(), output.clone(), pending.clone(), "1-proxy-");
+        let request = |id: u64, method: &str, params: Value| json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        let first_line = json!({ "line": 0, "character": 0 });
+        let requests = [
+            request(0, "initialize", json!({})),
+            request(
+                1,
+                "textDocument/codeAction",
+                json!({ "range": { "start": first_line, "end": first_line }, "context": {} }),
+            ),
+        ];
+        let command = "zed.intellij.reloadProject";
+        let run_it = request(2, "workspace/executeCommand", json!({ "command": command }));
+        let from_editor = [frame(&requests[0]), frame(&requests[1]), frame(&run_it)].concat();
+        let answers = [
+            json!({ "jsonrpc": "2.0", "id": 0, "result": { "capabilities": {} } }),
+            json!({ "jsonrpc": "2.0", "id": 1, "result": [] }),
+        ];
+        let from_server = [frame(&answers[0]), frame(&answers[1])].concat();
+
+        run_input(&from_editor[..], writer, output.clone(), reload.clone()).await;
+        assert_eq!(next_message(&mut server).await, requests[0]);
+        assert_eq!(next_message(&mut server).await, requests[1]);
+        assert_eq!(
+            next_message(&mut server).await["method"],
+            "intellij/reloadWorkspace"
+        );
+        assert_eq!(
+            next_message(&mut editor).await,
+            json!({ "jsonrpc": "2.0", "id": 2, "result": null })
+        );
+
+        run_output(&from_server[..], output, pending, reload).await;
+        let declared = next_message(&mut editor).await;
+        assert_eq!(
+            declared["result"]["capabilities"]["executeCommandProvider"]["commands"],
+            json!([command])
+        );
+        let actions = next_message(&mut editor).await;
+        assert_eq!(actions["result"][0]["command"]["command"], command);
+    }
+
+    async fn next_message(reader: &mut AsyncLspReader<tokio::io::DuplexStream>) -> Value {
+        let raw = tokio::time::timeout(std::time::Duration::from_secs(5), reader.read_message())
+            .await
+            .expect("no message within five seconds");
+        parse_lsp_content(&raw.unwrap().unwrap()).unwrap()
+    }
+
     #[test]
     fn intellij_server_never_sees_jdtls_decompiled_sources() {
         let uri =
