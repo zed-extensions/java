@@ -1,6 +1,7 @@
 mod dap_relay;
 mod library_sources;
 mod navigation_links;
+mod related_tests;
 
 use java_proxy::{
     http::Channel,
@@ -15,6 +16,7 @@ use proxy_common::{
     },
     encode_lsp, parse_lsp_content, raw_has_id, AsyncLspReader, FrameWriter, PendingResponses,
 };
+use related_tests::{ForEditor, HeldActions, RelatedTests};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{fs, io, path::Path, sync::Arc};
@@ -63,12 +65,19 @@ impl Backend for Intellij {
         reader: tokio::process::ChildStdout,
         output: FrameWriter,
         pending: Arc<PendingResponses>,
-        _: String,
+        owned_id_prefix: String,
     ) -> Routers {
         library_sources::init_cache_root();
+        let tests = RelatedTests::new(
+            writer.clone(),
+            output.clone(),
+            pending.clone(),
+            &owned_id_prefix,
+        );
+        let input = run_input(tokio::io::stdin(), writer, output.clone(), tests.clone());
         Routers {
-            input: Box::pin(run_input(tokio::io::stdin(), writer, output.clone())),
-            output: tokio::spawn(run_output(reader, output, pending)),
+            input: Box::pin(input),
+            output: tokio::spawn(run_output(reader, output, pending, tests)),
             shutdown: Box::pin(std::future::ready(())),
         }
     }
@@ -127,7 +136,12 @@ fn result_port(response: &Value) -> Option<u16> {
         .filter(|&port| port != 0)
 }
 
-async fn run_input(reader: impl AsyncRead + Unpin, writer: FrameWriter, output: FrameWriter) {
+async fn run_input(
+    reader: impl AsyncRead + Unpin,
+    writer: FrameWriter,
+    output: FrameWriter,
+    tests: Arc<RelatedTests>,
+) {
     let mut reader = AsyncLspReader::new(reader);
     while let Ok(Some(raw)) = reader.read_message().await {
         let route = if contains_subslice(&raw, LIBRARY_SOURCES_DIR.as_bytes()) {
@@ -138,6 +152,7 @@ async fn run_input(reader: impl AsyncRead + Unpin, writer: FrameWriter, output: 
             route_intellij_input(raw)
         };
         let sent = match route {
+            IntellijInput::Forward(raw) if tests.intercept(&raw) => continue,
             IntellijInput::Forward(raw) => writer.write(raw).await,
             IntellijInput::Respond(response) => output.send_value(&response).await,
             IntellijInput::Drop => continue,
@@ -152,10 +167,20 @@ async fn run_output(
     reader: impl AsyncRead + Unpin,
     output: FrameWriter,
     pending: Arc<PendingResponses>,
+    tests: Arc<RelatedTests>,
 ) {
     let mut reader = AsyncLspReader::new(reader);
     let mut jobs = JoinSet::new();
+    let mut held = JoinSet::new();
     while let Ok(Some(raw)) = reader.read_message().await {
+        let raw = match tests.for_editor(raw) {
+            ForEditor::Now(raw) => raw,
+            ForEditor::Held(actions) => {
+                while held.try_join_next().is_some() {}
+                held.spawn(send_held(actions, output.clone()));
+                continue;
+            }
+        };
         let has_jar = contains_subslice(&raw, b"\"jar:");
         let has_link = navigation_links::may_contain_links(&raw);
         if has_jar || has_link || (pending.has_owned_ids() && raw_has_id(&raw)) {
@@ -186,7 +211,24 @@ async fn run_output(
             break;
         }
     }
+    tests.server_is_gone();
+    held.join_all().await;
     jobs.join_all().await;
+}
+
+/// Send code actions that waited for those of the proxy, with library
+/// locations and links rewritten like in any other answer.
+async fn send_held(actions: HeldActions, output: FrameWriter) -> io::Result<()> {
+    let raw = actions.complete().await;
+    let has_jar = contains_subslice(&raw, b"\"jar:");
+    let has_link = navigation_links::may_contain_links(&raw);
+    let Some(root) = library_sources::cache_root().filter(|_| has_jar || has_link) else {
+        return output.send_raw(raw).await;
+    };
+    let Some(message) = parse_lsp_content(&raw) else {
+        return output.send_raw(raw).await;
+    };
+    rewrite_output(raw, message, has_jar, has_link, root, output).await
 }
 
 async fn rewrite_output(
@@ -317,5 +359,95 @@ mod tests {
             route_intellij_input(frame(&project_hover)),
             IntellijInput::Forward(frame(&project_hover))
         );
+    }
+
+    #[tokio::test]
+    async fn a_test_is_offered_and_opened_without_the_server_seeing_the_command() {
+        use tokio::io::AsyncWriteExt;
+
+        let (to_server, server) = tokio::io::duplex(1 << 16);
+        let (to_editor, editor) = tokio::io::duplex(1 << 16);
+        let (mut from_server, server_output) = tokio::io::duplex(1 << 16);
+        let (writer, _writer_task) = FrameWriter::start(to_server);
+        let (output, _output_task) = FrameWriter::start(to_editor);
+        let mut server = AsyncLspReader::new(server);
+        let mut editor = AsyncLspReader::new(editor);
+        let pending = Arc::new(PendingResponses::new());
+        let tests = RelatedTests::new(writer.clone(), output.clone(), pending.clone(), "1-proxy-");
+        tokio::spawn(run_output(
+            server_output,
+            output.clone(),
+            pending,
+            tests.clone(),
+        ));
+        let from_editor = |messages: &[Value]| {
+            let frames = messages.iter().map(frame).collect::<Vec<_>>().concat();
+            let (writer, output, tests) = (writer.clone(), output.clone(), tests.clone());
+            async move { run_input(&frames[..], writer, output, tests).await }
+        };
+
+        let editor_opens = json!({ "window": { "showDocument": { "support": true } } });
+        let initialize = request(0, "initialize", json!({ "capabilities": editor_opens }));
+        let position = json!({ "line": 3, "character": 4 });
+        let ask = request(
+            1,
+            "textDocument/codeAction",
+            json!({
+                "textDocument": { "uri": "file:///p/src/A.java" },
+                "range": { "start": position, "end": position },
+                "context": {}
+            }),
+        );
+        from_editor(&[initialize.clone(), ask.clone()]).await;
+        assert_eq!(next_message(&mut server).await, initialize);
+        assert_eq!(next_message(&mut server).await, ask);
+        let lookup = next_message(&mut server).await;
+        assert_eq!(lookup["method"], "intellij/relatedTests");
+
+        let target = json!({ "uri": "file:///p/test/ATest.java" });
+        let related = json!({ "isTest": false, "targets": [target] });
+        for answer in [
+            result(&json!(0), json!({ "capabilities": {} })),
+            result(&json!(1), json!([])),
+            result(&lookup["id"], related),
+        ] {
+            from_server.write_all(&frame(&answer)).await.unwrap();
+        }
+        let initialized = next_message(&mut editor).await;
+        let declared = &initialized["result"]["capabilities"]["executeCommandProvider"]["commands"];
+        let actions = next_message(&mut editor).await;
+        let command = &actions["result"][0]["command"];
+        assert_eq!(actions["result"][0]["title"], "Go to test ATest");
+        assert_eq!(declared, &json!([command["command"]]));
+
+        let run = json!({ "command": command["command"], "arguments": command["arguments"] });
+        from_editor(&[request(2, "workspace/executeCommand", run)]).await;
+        assert_eq!(
+            next_message(&mut editor).await,
+            result(&json!(2), Value::Null)
+        );
+        let show = next_message(&mut editor).await;
+        assert_eq!(show["method"], "window/showDocument");
+        assert_eq!(show["params"]["uri"], target["uri"]);
+
+        let shown = result(&show["id"], json!({ "success": true }));
+        let saved = json!({ "jsonrpc": "2.0", "method": "textDocument/didSave", "params": {} });
+        from_editor(&[shown, saved.clone()]).await;
+        assert_eq!(next_message(&mut server).await, saved);
+    }
+
+    fn request(id: u64, method: &str, params: Value) -> Value {
+        json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
+    }
+
+    fn result(id: &Value, result: Value) -> Value {
+        json!({ "jsonrpc": "2.0", "id": id, "result": result })
+    }
+
+    async fn next_message(reader: &mut AsyncLspReader<tokio::io::DuplexStream>) -> Value {
+        let raw = tokio::time::timeout(std::time::Duration::from_secs(5), reader.read_message())
+            .await
+            .expect("no message within five seconds");
+        parse_lsp_content(&raw.unwrap().unwrap()).unwrap()
     }
 }

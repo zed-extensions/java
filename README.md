@@ -140,6 +140,8 @@ The extension requires `accept_eula` before downloading or starting the server. 
 
 **Library sources.** Go-to-definition into the JDK or a dependency opens its source: the extension's proxy extracts the file from the source archive (`src.zip`, `*-sources.jar`) into a read-only, per-user cache in the system temp directory (`intellij_library_sources-<uid>/`, or `intellij_library_sources/` on Windows), which the OS cleans up. Links in hover documentation open the target in Zed; JDK Javadoc pages not shipped in `src.zip` open in the online JDK documentation. Libraries without sources are not decompiled yet.
 
+**Go to test.** The code actions of a Java file (`editor: toggle code actions`) include "Go to test ..." for each test class of a class, and "Go to tested class ..." in a test class.
+
 **Debugging.** Keep the default `Java` debugger when switching language servers. Launch, attach, and the main-method and test gutter buttons use IntelliJ when it is the worktree’s only active Java server. If JDTLS and IntelliJ are both running, plain Java configurations use JDTLS.
 
 For an IntelliJ launch through Gradle or Bazel, set `tool` to `"gradle"` or `"bazel"`. Set `"tool": "java"` to explicitly use IntelliJ for a JVM launch or attach when both servers are running. In a saved IntelliJ launch, supply the fully qualified `mainClass` and use arrays for `args` and `vmArgs`. For attach, supply the JDWP `port`. The host defaults to `localhost`.
