@@ -1,6 +1,7 @@
 mod dap_relay;
 mod library_sources;
 mod navigation_links;
+mod todo_comments;
 
 use java_proxy::{
     http::Channel,
@@ -18,6 +19,7 @@ use proxy_common::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{fs, io, path::Path, sync::Arc};
+use todo_comments::TodoComments;
 use tokio::{
     io::AsyncRead,
     process::Command,
@@ -66,9 +68,15 @@ impl Backend for Intellij {
         _: String,
     ) -> Routers {
         library_sources::init_cache_root();
+        let todos = Arc::new(TodoComments::default());
         Routers {
-            input: Box::pin(run_input(tokio::io::stdin(), writer, output.clone())),
-            output: tokio::spawn(run_output(reader, output, pending)),
+            input: Box::pin(run_input(
+                tokio::io::stdin(),
+                writer,
+                output.clone(),
+                todos.clone(),
+            )),
+            output: tokio::spawn(run_output(reader, output, pending, todos)),
             shutdown: Box::pin(std::future::ready(())),
         }
     }
@@ -127,7 +135,12 @@ fn result_port(response: &Value) -> Option<u16> {
         .filter(|&port| port != 0)
 }
 
-async fn run_input(reader: impl AsyncRead + Unpin, writer: FrameWriter, output: FrameWriter) {
+async fn run_input(
+    reader: impl AsyncRead + Unpin,
+    writer: FrameWriter,
+    output: FrameWriter,
+    todos: Arc<TodoComments>,
+) {
     let mut reader = AsyncLspReader::new(reader);
     while let Ok(Some(raw)) = reader.read_message().await {
         let route = if contains_subslice(&raw, LIBRARY_SOURCES_DIR.as_bytes()) {
@@ -138,7 +151,10 @@ async fn run_input(reader: impl AsyncRead + Unpin, writer: FrameWriter, output: 
             route_intellij_input(raw)
         };
         let sent = match route {
-            IntellijInput::Forward(raw) => writer.write(raw).await,
+            IntellijInput::Forward(raw) => {
+                todos.watch(&raw);
+                writer.write(raw).await
+            }
             IntellijInput::Respond(response) => output.send_value(&response).await,
             IntellijInput::Drop => continue,
         };
@@ -152,10 +168,12 @@ async fn run_output(
     reader: impl AsyncRead + Unpin,
     output: FrameWriter,
     pending: Arc<PendingResponses>,
+    todos: Arc<TodoComments>,
 ) {
     let mut reader = AsyncLspReader::new(reader);
     let mut jobs = JoinSet::new();
     while let Ok(Some(raw)) = reader.read_message().await {
+        let raw = todos.for_editor(raw);
         let has_jar = contains_subslice(&raw, b"\"jar:");
         let has_link = navigation_links::may_contain_links(&raw);
         if has_jar || has_link || (pending.has_owned_ids() && raw_has_id(&raw)) {
@@ -317,5 +335,51 @@ mod tests {
             route_intellij_input(frame(&project_hover)),
             IntellijInput::Forward(frame(&project_hover))
         );
+    }
+
+    #[tokio::test]
+    async fn todo_comments_are_added_to_the_diagnostics_of_the_server() {
+        let (to_server, server) = tokio::io::duplex(1 << 16);
+        let (to_editor, editor) = tokio::io::duplex(1 << 16);
+        let (writer, _writer_task) = FrameWriter::start(to_server);
+        let (output, _output_task) = FrameWriter::start(to_editor);
+        let mut server = AsyncLspReader::new(server);
+        let mut editor = AsyncLspReader::new(editor);
+        let todos = Arc::new(TodoComments::default());
+        let uri = "file:///p/A.java";
+        let did_open = json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": uri, "languageId": "java", "version": 1, "text": "class A {} // TODO name it\n" } }
+        });
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "textDocument/diagnostic",
+            "params": { "textDocument": { "uri": uri } }
+        });
+        let answer =
+            json!({ "jsonrpc": "2.0", "id": 1, "result": { "kind": "full", "items": [] } });
+
+        let from_editor = [frame(&did_open), frame(&request)].concat();
+        run_input(&from_editor[..], writer, output.clone(), todos.clone()).await;
+        assert_eq!(next_message(&mut server).await, did_open);
+        assert_eq!(next_message(&mut server).await, request);
+
+        let pending = Arc::new(PendingResponses::new());
+        run_output(&frame(&answer)[..], output, pending, todos).await;
+        let items = next_message(&mut editor).await["result"]["items"].take();
+        assert_eq!(items[0]["message"], "TODO name it");
+        assert_eq!(
+            items[0]["range"]["start"],
+            json!({ "line": 0, "character": 14 })
+        );
+    }
+
+    async fn next_message(reader: &mut AsyncLspReader<tokio::io::DuplexStream>) -> Value {
+        let raw = tokio::time::timeout(std::time::Duration::from_secs(5), reader.read_message())
+            .await
+            .expect("no message within five seconds");
+        parse_lsp_content(&raw.unwrap().unwrap()).unwrap()
     }
 }
