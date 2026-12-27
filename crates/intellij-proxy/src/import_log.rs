@@ -10,15 +10,15 @@
 //! the import itself, with standard work done progress, and writes the
 //! failure to the log itself.
 
-use proxy_common::contains_subslice;
-use serde_json::{json, Value};
+use proxy_common::{
+    contains_subslice,
+    window::{log_message, message_type, show_message, WindowMessage},
+};
+use serde_json::Value;
 
 const IMPORT_LOG: &str = "intellij/importLog";
 /// The most of a failure's text shown in the message.
 const MAX_FAILURE_CHARS: usize = 300;
-/// LSP `MessageType`.
-const ERROR: u64 = 1;
-const INFO: u64 = 3;
 
 /// Whether a raw server message may be a line of the import log.
 pub fn may_concern(raw: &[u8]) -> bool {
@@ -27,26 +27,33 @@ pub fn may_concern(raw: &[u8]) -> bool {
 
 /// What the editor gets in place of `message`, or `None` when it is not a
 /// line of the import log.
-pub fn translate(message: &Value) -> Option<Value> {
+pub fn translate(message: &Value) -> Option<WindowMessage<String>> {
     if message["method"] != IMPORT_LOG {
         return None;
     }
     let params = &message["params"];
     let text = params["message"].as_str().unwrap_or_default();
     if params["failed"] == true {
-        return Some(failure_message(text));
+        return Some(show_message(message_type::ERROR, failure_text(text)));
     }
-    let kind = params["type"].as_u64().unwrap_or(INFO);
-    Some(notification(
-        "window/logMessage",
-        json!({ "type": kind, "message": format!("[import] {text}") }),
+    Some(log_message(
+        level(&params["type"]),
+        format!("[import] {text}"),
     ))
 }
 
-/// The message for a failed import. Zed renders it as Markdown, so the
-/// server's text goes into a code block, without the backticks that could end
-/// the block.
-fn failure_message(text: &str) -> Value {
+/// The server's `type` when it is an LSP `MessageType`.
+fn level(kind: &Value) -> u8 {
+    kind.as_u64()
+        .and_then(|kind| u8::try_from(kind).ok())
+        .filter(|kind| (message_type::ERROR..=message_type::DEBUG).contains(kind))
+        .unwrap_or(message_type::INFO)
+}
+
+/// The text for a failed import. Zed renders it as Markdown, so the server's
+/// text goes into a code block, without the backticks that could end the
+/// block.
+fn failure_text(text: &str) -> String {
     // The first line says what failed; the command line that failed follows.
     let first_line = text.trim().lines().next().unwrap_or_default();
     let cause = cut(first_line.trim_end_matches(':'), MAX_FAILURE_CHARS).replace('`', "'");
@@ -54,20 +61,10 @@ fn failure_message(text: &str) -> Value {
         "" => String::new(),
         cause => format!(":\n```\n{cause}\n```"),
     };
-    notification(
-        "window/showMessage",
-        json!({
-            "type": ERROR,
-            "message": format!(
-                "The project import failed{cause}\nThe build output is in the server's log \
-                 (dev: open language server logs)."
-            ),
-        }),
+    format!(
+        "The project import failed{cause}\nThe build output is in the server's log \
+         (dev: open language server logs)."
     )
-}
-
-fn notification(method: &str, params: Value) -> Value {
-    json!({ "jsonrpc": "2.0", "method": method, "params": params })
 }
 
 /// `text`, with `…` in place of what comes after `max` characters.
@@ -81,11 +78,12 @@ fn cut(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     const HINT: &str = "The build output is in the server's log (dev: open language server logs).";
 
     fn import_log(params: Value) -> Value {
-        notification(IMPORT_LOG, params)
+        json!({ "jsonrpc": "2.0", "method": IMPORT_LOG, "params": params })
     }
 
     #[test]
@@ -101,17 +99,29 @@ mod tests {
         }));
         assert_eq!(
             translate(&warning).unwrap(),
-            notification(
-                "window/logMessage",
-                json!({
-                    "type": 2,
-                    "message": "[import] Maven runs on the server's own JVM (Java 25).",
-                }),
+            log_message(
+                message_type::WARNING,
+                "[import] Maven runs on the server's own JVM (Java 25).".to_string(),
             )
         );
 
         let untyped = import_log(json!({ "message": "Workspace imported successfully" }));
-        assert_eq!(translate(&untyped).unwrap()["params"]["type"], INFO);
+        assert_eq!(
+            translate(&untyped).unwrap(),
+            log_message(
+                message_type::INFO,
+                "[import] Workspace imported successfully".to_string(),
+            )
+        );
+    }
+
+    #[test]
+    fn a_type_that_is_no_message_type_becomes_info() {
+        assert_eq!(level(&json!(4)), message_type::LOG);
+        assert_eq!(level(&json!(0)), message_type::INFO);
+        assert_eq!(level(&json!(6)), message_type::INFO);
+        assert_eq!(level(&json!(256)), message_type::INFO);
+        assert_eq!(level(&json!("error")), message_type::INFO);
     }
 
     #[test]
@@ -124,36 +134,29 @@ mod tests {
 
         assert_eq!(
             translate(&failed).unwrap(),
-            notification(
-                "window/showMessage",
-                json!({
-                    "type": ERROR,
-                    "message": format!(
-                        "The project import failed:\n```\nFailed to import Maven project in \
-                         /project\n```\n{HINT}"
-                    ),
-                }),
+            show_message(
+                message_type::ERROR,
+                format!(
+                    "The project import failed:\n```\nFailed to import Maven project in \
+                     /project\n```\n{HINT}"
+                ),
             )
         );
     }
 
     #[test]
     fn the_servers_text_cannot_format_the_message() {
-        let failure = failure_message("``` [click](https://example.com) `x`");
         assert_eq!(
-            failure["params"]["message"],
+            failure_text("``` [click](https://example.com) `x`"),
             format!("The project import failed:\n```\n''' [click](https://example.com) 'x'\n```\n{HINT}")
         );
 
-        let long = failure_message(&"é".repeat(MAX_FAILURE_CHARS + 1));
+        let long = failure_text(&"é".repeat(MAX_FAILURE_CHARS + 1));
         let cut_off = format!("{}…\n", "é".repeat(MAX_FAILURE_CHARS));
-        assert!(long["params"]["message"]
-            .as_str()
-            .unwrap()
-            .contains(&cut_off));
+        assert!(long.contains(&cut_off));
 
         assert_eq!(
-            failure_message(" \n")["params"]["message"],
+            failure_text(" \n"),
             format!("The project import failed\n{HINT}")
         );
     }
@@ -161,10 +164,11 @@ mod tests {
     #[test]
     fn other_messages_are_not_translated() {
         let hover = json!({ "jsonrpc": "2.0", "id": 1, "result": { "contents": IMPORT_LOG } });
-        let state = notification(
-            "intellij/workspaceImportState",
-            json!({ "phase": "FINISHED" }),
-        );
+        let state = json!({
+            "jsonrpc": "2.0",
+            "method": "intellij/workspaceImportState",
+            "params": { "phase": "FINISHED" },
+        });
         assert!(may_concern(hover.to_string().as_bytes()));
         assert_eq!(translate(&hover), None);
         assert!(!may_concern(state.to_string().as_bytes()));

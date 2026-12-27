@@ -14,7 +14,9 @@ use proxy_common::{
         IntellijDebugSession, JavaServer, ProxyRequest, DECOMPILED_DIR, INTELLIJ_ACCEPT_EULA,
         LIBRARY_SOURCES_DIR, START_INTELLIJ_DEBUG,
     },
-    encode_lsp, parse_lsp_content, raw_has_id, AsyncLspReader, FrameWriter, PendingResponses,
+    encode_lsp, parse_lsp_content, raw_has_id,
+    window::WindowMessage,
+    AsyncLspReader, FrameWriter, PendingResponses,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -198,7 +200,7 @@ async fn run_output(
 
 /// What the editor gets in place of `raw` when it is a line of the server's
 /// import log.
-fn import_log_message(raw: &[u8]) -> Option<Value> {
+fn import_log_message(raw: &[u8]) -> Option<WindowMessage<String>> {
     if !import_log::may_concern(raw) {
         return None;
     }

@@ -1,33 +1,11 @@
-use serde::Serialize;
 use std::sync::OnceLock;
 
-use proxy_common::FrameWriter;
+use proxy_common::{
+    window::{log_message, message_type},
+    FrameWriter,
+};
 
 static OUTPUT: OnceLock<FrameWriter> = OnceLock::new();
-
-/// LSP `MessageType` constants as defined in the specification.
-/// https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#messageType
-#[allow(dead_code)]
-mod message_type {
-    pub const ERROR: u8 = 1;
-    pub const WARNING: u8 = 2;
-    pub const INFO: u8 = 3;
-    pub const LOG: u8 = 4;
-    pub const DEBUG: u8 = 5;
-}
-
-#[derive(Serialize)]
-struct LogMessageNotification<'a> {
-    jsonrpc: &'static str,
-    method: &'static str,
-    params: LogMessageParams<'a>,
-}
-
-#[derive(Serialize)]
-struct LogMessageParams<'a> {
-    r#type: u8,
-    message: &'a str,
-}
 
 /// Sends a `window/logMessage` LSP notification to stdout so that Zed
 /// displays the message in its Server Logs panel.
@@ -38,17 +16,8 @@ pub fn init(output: FrameWriter) {
 }
 
 fn send_log_message(level: u8, message: &str) {
-    let notification = LogMessageNotification {
-        jsonrpc: "2.0",
-        method: "window/logMessage",
-        params: LogMessageParams {
-            r#type: level,
-            message,
-        },
-    };
-
     if let Some(output) = OUTPUT.get() {
-        if !output.try_notify(&notification) {
+        if !output.try_notify(&log_message(level, message)) {
             eprintln!("{message}");
         }
     }
