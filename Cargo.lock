@@ -553,7 +553,6 @@ version = "6.8.31"
 dependencies = [
  "libc",
  "proxy-common",
- "serde",
  "serde_json",
  "tokio",
 ]

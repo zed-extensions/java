@@ -20,6 +20,7 @@ mod pending;
 #[cfg(feature = "tokio")]
 pub use pending::PendingResponses;
 pub mod uri;
+pub mod window;
 
 #[cfg(feature = "tokio")]
 pub use lsp::AsyncLspReader;

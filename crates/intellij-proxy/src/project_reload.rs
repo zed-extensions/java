@@ -24,7 +24,12 @@ use std::{
 };
 
 use proxy_common::{
-    contains_subslice, encode_lsp, parse_lsp_content, raw_has_id, FrameWriter, PendingResponses,
+    contains_subslice, encode_lsp, parse_lsp_content, raw_has_id,
+    window::{
+        message_type::{ERROR, INFO, WARNING},
+        show_message,
+    },
+    FrameWriter, PendingResponses,
 };
 use serde_json::{json, Value};
 
@@ -42,10 +47,6 @@ const RELOAD_TIMEOUT: Duration = Duration::from_secs(600);
 const NOT_IMPORTED: [&str; 2] = ["FAILED", "BLOCKED"];
 /// LSP `ErrorCodes`: the request was cancelled, by the editor or the server.
 const CANCELLED: [i64; 2] = [-32800, -32802];
-/// LSP `MessageType`.
-const ERROR: u64 = 1;
-const WARNING: u64 = 2;
-const INFO: u64 = 3;
 
 pub struct ProjectReload {
     server: FrameWriter,
@@ -187,8 +188,9 @@ impl ProjectReload {
     /// Answer the editor's command and reload, unless this is not the first
     /// command since the last reload ended.
     async fn run_command(self: Arc<Self>, editor_id: Value, is_first: bool) {
-        self.send_to_editor(json!({ "jsonrpc": "2.0", "id": editor_id, "result": null }))
-            .await;
+        let done = json!({ "jsonrpc": "2.0", "id": editor_id, "result": null });
+        // The editor is gone when a message to it fails, and the proxy ends with it.
+        let _ = self.editor.send_value(&done).await;
         if !is_first {
             self.show(INFO, "The project is already being reloaded.")
                 .await;
@@ -203,7 +205,7 @@ impl ProjectReload {
 
     /// Ask the server to import the project again; returns what to tell the
     /// user about it, if anything.
-    async fn reload(&self) -> Option<(u64, String)> {
+    async fn reload(&self) -> Option<(u8, String)> {
         self.is_import_incomplete.store(false, Ordering::Relaxed);
         let params = json!({ "initializationOptions": self.options.get() });
         let sequence = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -232,7 +234,7 @@ impl ProjectReload {
         ))
     }
 
-    fn import_outcome(&self) -> (u64, String) {
+    fn import_outcome(&self) -> (u8, String) {
         if self.is_import_incomplete.load(Ordering::Relaxed) {
             let text = "The project was reloaded, but not all of it was imported. The server's \
                         log may say why (dev: open language server logs).";
@@ -242,18 +244,8 @@ impl ProjectReload {
         }
     }
 
-    async fn show(&self, kind: u64, text: &str) {
-        self.send_to_editor(json!({
-            "jsonrpc": "2.0",
-            "method": "window/showMessage",
-            "params": { "type": kind, "message": text }
-        }))
-        .await;
-    }
-
-    /// The editor is gone when this fails, and the proxy ends with it.
-    async fn send_to_editor(&self, message: Value) {
-        let _ = self.editor.send_value(&message).await;
+    async fn show(&self, kind: u8, text: &str) {
+        let _ = self.editor.send_value(&show_message(kind, text)).await;
     }
 }
 
@@ -370,12 +362,12 @@ mod tests {
             assert!(self.pending.route(&answer));
         }
 
-        async fn shown(&mut self) -> (u64, String) {
+        async fn shown(&mut self) -> (u8, String) {
             let message = next(&mut self.editor).await;
             assert_eq!(message["method"], "window/showMessage");
             let params = &message["params"];
             (
-                params["type"].as_u64().unwrap(),
+                u8::try_from(params["type"].as_u64().unwrap()).unwrap(),
                 params["message"].as_str().unwrap().to_owned(),
             )
         }
