@@ -4,7 +4,7 @@ mod unix;
 mod windows;
 
 #[cfg(unix)]
-pub use unix::monitor_parent;
+pub use unix::{monitor_parent, run_group_guard, GroupGuard};
 #[cfg(windows)]
 pub use windows::monitor_parent;
 

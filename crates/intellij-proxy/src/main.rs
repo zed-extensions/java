@@ -32,6 +32,7 @@ fn main() {
 struct Intellij;
 impl Backend for Intellij {
     const SERVER: JavaServer = JavaServer::Intellij;
+    const OWNS_PROCESS_GROUP: bool = true;
     fn add_server_args(cmd: &mut Command, launcher: &Path, args: &[String]) -> io::Result<()> {
         let args = match args {
             [flag, rest @ ..] if flag == INTELLIJ_ACCEPT_EULA => {

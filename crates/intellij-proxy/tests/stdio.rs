@@ -104,3 +104,88 @@ async fn library_navigation_round_trips_through_the_intellij_executable() {
     assert!(server_frames.read_message().unwrap().is_none());
     assert!(fs::read_dir(port_dir).unwrap().next().is_none());
 }
+
+fn spawn_proxy_with_server(dir: &std::path::Path, server: &str) -> tokio::process::Child {
+    Command::new(env!("CARGO_BIN_EXE_intellij-proxy"))
+        .current_dir(dir)
+        .env("TMPDIR", dir)
+        .arg(dir)
+        .args(["sh", "-c", server])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+async fn program_started_by_the_server(dir: &std::path::Path) -> String {
+    let file = dir.join("program-pid");
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match fs::read_to_string(&file) {
+                Ok(pid) if pid.ends_with('\n') => return pid.trim().to_owned(),
+                _ => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
+async fn is_running(pid: &str) -> bool {
+    Command::new("kill")
+        .args(["-0", pid])
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .unwrap()
+        .success()
+}
+
+async fn stops_within_five_seconds(pid: &str) -> bool {
+    timeout(Duration::from_secs(5), async {
+        while is_running(pid).await {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// The proxy publishes its port after it started the guard of the server's group.
+async fn proxy_is_registered(dir: &std::path::Path) {
+    let registrations = dir.join("proxy");
+    timeout(Duration::from_secs(5), async {
+        while !fs::read_dir(&registrations).is_ok_and(|mut entries| entries.next().is_some()) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_program_the_server_left_running_is_stopped_after_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut proxy = spawn_proxy_with_server(dir.path(), "sleep 60 & echo $! > program-pid");
+    let _editor = proxy.stdin.take().unwrap();
+    let program = program_started_by_the_server(dir.path()).await;
+    assert!(timeout(Duration::from_secs(5), proxy.wait())
+        .await
+        .unwrap()
+        .unwrap()
+        .success());
+    assert!(stops_within_five_seconds(&program).await);
+}
+
+#[tokio::test]
+async fn a_program_the_server_left_running_is_stopped_after_a_killed_proxy() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = "sleep 60 & echo $! > program-pid; exec cat";
+    let mut proxy = spawn_proxy_with_server(dir.path(), server);
+    let _editor = proxy.stdin.take().unwrap();
+    let program = program_started_by_the_server(dir.path()).await;
+    proxy_is_registered(dir.path()).await;
+    assert!(is_running(&program).await);
+    proxy.kill().await.unwrap();
+    assert!(stops_within_five_seconds(&program).await);
+}

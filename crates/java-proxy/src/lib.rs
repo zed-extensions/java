@@ -72,6 +72,8 @@ pub struct Routers {
 
 pub trait Backend: Send + 'static {
     const SERVER: JavaServer;
+    /// The server starts programs that must not outlive it, such as a debugged application.
+    const OWNS_PROCESS_GROUP: bool = false;
     fn add_server_args(cmd: &mut Command, _launcher: &Path, args: &[String]) -> io::Result<()> {
         cmd.args(args);
         Ok(())
@@ -87,6 +89,10 @@ pub trait Backend: Send + 'static {
 }
 
 pub fn run<B: Backend>() {
+    #[cfg(unix)]
+    if B::OWNS_PROCESS_GROUP {
+        proxy_common::platform::run_group_guard();
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -158,6 +164,10 @@ async fn run_proxy<B: Backend>(
     let mut cmd = Command::new(bin);
 
     B::add_server_args(&mut cmd, Path::new(bin), child_args)?;
+    #[cfg(unix)]
+    if B::OWNS_PROCESS_GROUP {
+        cmd.process_group(0);
+    }
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -165,11 +175,12 @@ async fn run_proxy<B: Backend>(
         .kill_on_drop(true)
         .spawn()
         .map_err(|error| io::Error::new(error.kind(), format!("Failed to spawn {bin}: {error}")))?;
-    lsp_info!(
-        "{:?} process spawned (pid={})",
-        B::SERVER,
-        child.id().unwrap()
-    );
+    let server_pid = child.id().unwrap();
+    lsp_info!("{:?} process spawned (pid={server_pid})", B::SERVER);
+    #[cfg(unix)]
+    let _group_guard = B::OWNS_PROCESS_GROUP
+        .then(|| guard_process_group(server_pid))
+        .flatten();
     let _registration = match PortRegistration::publish(Path::new(workdir), &proxy_id, port) {
         Ok(registration) => registration,
         Err(error) => {
@@ -229,6 +240,13 @@ async fn run_proxy<B: Backend>(
         cleanup.await;
     }
     status.map(|_| ())
+}
+
+#[cfg(unix)]
+fn guard_process_group(leader: u32) -> Option<proxy_common::platform::GroupGuard> {
+    proxy_common::platform::GroupGuard::start(leader)
+        .inspect_err(|error| lsp_warn!("Cannot guard the server's process group: {error}"))
+        .ok()
 }
 
 #[cfg(test)]
