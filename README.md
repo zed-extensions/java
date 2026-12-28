@@ -140,7 +140,7 @@ The extension requires `accept_eula` before downloading or starting the server. 
 
 **Library sources.** Go-to-definition into the JDK or a dependency opens its source: the extension's proxy extracts the file from the source archive (`src.zip`, `*-sources.jar`) into a read-only, per-user cache in the system temp directory (`intellij_library_sources-<uid>/`, or `intellij_library_sources/` on Windows), which the OS cleans up. Links in hover documentation open the target in Zed; JDK Javadoc pages not shipped in `src.zip` open in the online JDK documentation. Libraries without sources are not decompiled yet.
 
-**Reload project.** After you change and save `pom.xml` or a Gradle file, put the cursor on the first line of a Java file and run the code action "Reload project" (`editor: toggle code actions`). The server imports the project again without a restart. It uses the settings it was started with, so a changed setting still needs `editor: restart language server`.
+**Reload project.** After you change and save `pom.xml` or a Gradle file, run the code action "Reload project" in any Java file (`editor: toggle code actions`). The server imports the project again without a restart. It uses the settings it was started with, so a changed setting still needs `editor: restart language server`.
 
 **Debugging.** Keep the default `Java` debugger when switching language servers. Launch, attach, and the main-method and test gutter buttons use IntelliJ when it is the worktree’s only active Java server. If JDTLS and IntelliJ are both running, plain Java configurations use JDTLS.
 

@@ -8,11 +8,11 @@
 //! sends before the answer.
 //!
 //! Zed has no command for a reload, so the proxy offers it as a code action
-//! on the first line of a file, with a command only the proxy knows. The
-//! action is added to the server's own answer, so the request itself, its
-//! errors and its cancellation stay between the editor and the server. Zed
-//! runs a command only when the server declared it, so the proxy adds its
-//! command to the `initialize` result in the same way.
+//! on every line, with a command only the proxy knows. The action is added
+//! to the server's own answer, so the request itself, its errors and its
+//! cancellation stay between the editor and the server. Zed runs a command
+//! only when the server declared it, so the proxy adds its command to the
+//! `initialize` result in the same way.
 
 use std::{
     collections::HashMap,
@@ -257,12 +257,11 @@ impl ProjectReload {
     }
 }
 
-/// Whether a `textDocument/codeAction` request gets the reload: on the first
-/// line, and not when it asks for some kinds only (`context.only`, as on
-/// save), because the reload has no kind.
+/// Whether a `textDocument/codeAction` request gets the reload: not when it
+/// asks for some kinds only (`context.only`, as on save), because the reload
+/// has no kind.
 fn is_offered_for(params: &Value) -> bool {
-    params.pointer("/range/start/line").and_then(Value::as_u64) == Some(0)
-        && params.pointer("/context/only").is_none()
+    params.pointer("/context/only").is_none()
 }
 
 /// Add the reload to the code actions of `answer`; returns whether it has a
@@ -423,11 +422,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_first_line_gets_the_reload_after_the_servers_actions() {
+    async fn every_line_gets_the_reload_after_the_servers_actions() {
         let session = Session::start();
         let organize = json!({ "title": "Organize imports" });
         assert!(!session.answers(code_action(1, 0, json!({ "diagnostics": [] }))));
-        assert!(!session.answers(code_action(2, 0, json!({}))));
+        assert!(!session.answers(code_action(2, 4, json!({}))));
 
         assert_eq!(
             session.editor_gets(&result(1, json!([organize])))["result"],
@@ -460,18 +459,17 @@ mod tests {
     async fn other_requests_are_left_alone() {
         let session = Session::start();
         let on_save = json!({ "only": ["source.organizeImports"] });
-        let other_command = request(3, EXECUTE_COMMAND, json!({ "command": "decompile" }));
+        let other_command = request(2, EXECUTE_COMMAND, json!({ "command": "decompile" }));
         let mentions_it = json!({
             "jsonrpc": "2.0",
             "method": "textDocument/didChange",
             "params": { "contentChanges": [{ "text": COMMAND }] }
         });
 
-        assert!(!session.answers(code_action(1, 4, json!({}))));
-        assert!(!session.answers(code_action(2, 0, on_save)));
+        assert!(!session.answers(code_action(1, 0, on_save)));
         assert!(!session.answers(other_command));
         assert!(!session.answers(mentions_it));
-        for id in 1..=3 {
+        for id in 1..=2 {
             let answer = result(id, json!([]));
             assert_eq!(session.editor_gets(&answer), answer);
         }
