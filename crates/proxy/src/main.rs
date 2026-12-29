@@ -2,7 +2,7 @@ mod completions;
 mod decompile;
 use java_proxy::{http::Channel, lsp_warn, navigation_cache, Backend, Routers};
 use proxy_common::contract::{
-    JavaServer, ProxyRequest, StartTestRelay, DECOMPILED_DIR, LIBRARY_SOURCES_DIR, START_TEST_RELAY,
+    JavaServer, ProxyRequest, StartTestRelay, DECOMPILED_DIR, START_TEST_RELAY,
 };
 mod test_runner;
 
@@ -201,21 +201,12 @@ async fn route_zed_message(context: &StdinContext, raw: &[u8]) -> InputRoute {
     if !raw_has_id(raw)
         && !contains_subslice(raw, b"$/cancelRequest")
         && !contains_subslice(raw, DECOMPILED_DIR.as_bytes())
-        && !contains_subslice(raw, LIBRARY_SOURCES_DIR.as_bytes())
     {
         return InputRoute::Forward;
     }
     let Some(message) = parse_lsp_content(raw) else {
         return InputRoute::Forward;
     };
-    if contains_subslice(raw, LIBRARY_SOURCES_DIR.as_bytes()) {
-        if let Some(route) = navigation_cache::route_foreign(&message, LIBRARY_SOURCES_DIR) {
-            if let navigation_cache::Foreign::Respond(response) = route {
-                let _ = context.output.send_value(&response).await;
-            }
-            return InputRoute::Consumed;
-        }
-    }
     if message.get("method").and_then(Value::as_str) == Some("$/cancelRequest") {
         return route_zed_cancellation(context, &message).await;
     }
@@ -262,7 +253,7 @@ fn rewrite_request_uri(raw: Vec<u8>) -> Vec<u8> {
 /// Whether an editor notification concerns a decompiled-source document whose
 /// lifecycle JDTLS must not observe.
 fn is_decompiled_document_notification(message: &Value) -> bool {
-    navigation_cache::is_lifecycle_notification_in(message, DECOMPILED_DIR)
+    navigation_cache::is_decompiled_lifecycle_notification(message)
 }
 
 async fn route_zed_cancellation(context: &StdinContext, message: &Value) -> InputRoute {
@@ -618,34 +609,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn jdtls_never_sees_intellij_library_sources() {
-        let fixture = RoutingFixture::new();
-        let context = fixture.stdin_context();
-        let uri = proxy_common::test_util::cached_document_uri(LIBRARY_SOURCES_DIR);
-        let did_open = json!({
-            "jsonrpc": "2.0",
-            "method": "textDocument/didOpen",
-            "params": { "textDocument": { "uri": uri, "languageId": "java", "version": 1, "text": "" } }
-        });
-        assert_eq!(
-            route_zed_message(&context, &frame(&did_open)).await,
-            InputRoute::Consumed
-        );
-
-        let hover = json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "textDocument/hover",
-            "params": { "textDocument": { "uri": uri }, "position": { "line": 0, "character": 0 } }
-        });
-        assert_eq!(
-            route_zed_message(&context, &frame(&hover)).await,
-            InputRoute::Consumed
-        );
-        assert!(fixture.requests.lock().unwrap().tracked.is_empty());
-    }
-
-    #[tokio::test]
     async fn stdin_router_tracks_requests_and_forwards_cancellation_before_rewrite() {
         let fixture = RoutingFixture::new();
         let context = fixture.stdin_context();
@@ -726,7 +689,7 @@ mod tests {
             "method": "textDocument/didOpen",
             "params": {
                 "textDocument": {
-                    "uri": proxy_common::test_util::cached_document_uri(DECOMPILED_DIR)
+                    "uri": proxy_common::test_util::cached_document_uri()
                 }
             }
         })));
@@ -742,7 +705,7 @@ mod tests {
             "method": "textDocument/publishDiagnostics",
             "params": {
                 "textDocument": {
-                    "uri": proxy_common::test_util::cached_document_uri(DECOMPILED_DIR)
+                    "uri": proxy_common::test_util::cached_document_uri()
                 }
             }
         })));
@@ -757,7 +720,7 @@ mod tests {
             "method": "textDocument/didOpen",
             "params": {
                 "textDocument": {
-                    "uri": proxy_common::test_util::cached_document_uri(DECOMPILED_DIR),
+                    "uri": proxy_common::test_util::cached_document_uri(),
                     "text": "id"
                 }
             }

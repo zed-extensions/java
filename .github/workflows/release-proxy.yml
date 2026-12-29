@@ -52,14 +52,14 @@ jobs:
           CARGO_PROFILE_RELEASE_STRIP: symbols
           # The Apple linker signs arm64 by default. Also sign Intel releases at link time.
           CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS: -C link-arg=-Wl,-adhoc_codesign
-        run: cargo build --locked --release --target ${{ matrix.target }} -p jdtls-proxy -p intellij-proxy -p gradle-lsp-bridge
+        run: cargo build --locked --release --target ${{ matrix.target }} -p jdtls-proxy -p gradle-lsp-bridge
 
       - name: Package binaries (Unix)
         if: runner.os != 'Windows'
         shell: bash
         run: |
           mkdir assets
-          for binary in jdtls-proxy intellij-proxy gradle-lsp-bridge; do
+          for binary in jdtls-proxy gradle-lsp-bridge; do
             tar -czf "assets/$binary-$PLATFORM.tar.gz" -C "$RELEASE_DIR" "$binary"
           done
 
@@ -68,7 +68,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path assets
-          foreach ($binary in 'jdtls-proxy', 'intellij-proxy', 'gradle-lsp-bridge') {
+          foreach ($binary in 'jdtls-proxy', 'gradle-lsp-bridge') {
             Compress-Archive "$env:RELEASE_DIR/$binary.exe" "assets/$binary-$env:PLATFORM.zip"
           }
 

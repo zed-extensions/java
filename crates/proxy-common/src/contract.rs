@@ -17,20 +17,12 @@ pub fn sha1_hex(input: &str) -> String {
 pub enum JavaServer {
     /// JDTLS (the default): `jdt://` decompilation, completion re-ranking.
     Jdtls,
-    /// The IntelliJ server: `jar:` library sources, debug relay.
-    Intellij,
 }
 
 impl JavaServer {
-    /// File under `<workdir>/proxy/` holding the HTTP port of this server's
-    /// proxy for `workspace`. Per mode, so a JDTLS and an IntelliJ proxy on
-    /// the same worktree do not collide.
+    /// File under `<workdir>/proxy/` holding the JDTLS proxy port for this worktree.
     pub fn port_file_name(self, workspace: &str) -> String {
-        let id = sha1_hex(workspace.trim_end_matches('/'));
-        match self {
-            Self::Jdtls => id,
-            Self::Intellij => format!("{id}-intellij"),
-        }
+        sha1_hex(workspace.trim_end_matches('/'))
     }
 }
 
@@ -45,7 +37,6 @@ pub struct ProxyRequest {
 
 /// Returns the registration name for this server and worktree.
 pub const PROXY_ID: &str = "zed/java/proxyId";
-pub const START_INTELLIJ_DEBUG: &str = "zed/intellij/startDebugSession";
 pub const START_TEST_RELAY: &str = "zed/javaTestRunner/start";
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -61,65 +52,25 @@ pub struct TestSessionPorts {
     pub result_port: std::num::NonZeroU16,
 }
 
-/// The extension passes this as the first launcher argument after explicit user acceptance.
-pub const INTELLIJ_ACCEPT_EULA: &str = "--accept-eula";
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum DebugTool {
-    #[default]
-    Java,
-    Gradle,
-    Bazel,
-}
-
-impl DebugTool {
-    pub fn adapter_id(self) -> &'static str {
-        match self {
-            Self::Java => "intellij_jvm",
-            Self::Gradle => "intellij_gradle",
-            Self::Bazel => "intellij_bazel",
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct IntellijDebugSession {
-    pub workspace_uri: String,
-    pub tool: DebugTool,
-}
-
-/// Folder the IntelliJ proxy extracts library sources into.
-pub const LIBRARY_SOURCES_DIR: &str = "intellij_library_sources";
 /// Folder the JDTLS proxy writes decompiled classes into.
 pub const DECOMPILED_DIR: &str = "jdtls_decompiled";
 
-pub const ENTRY_CACHE: &str = "entries-v2";
-
-/// Recognize layouts written by either proxy, including earlier archive caches.
-pub fn in_navigation_cache(path: &str, cache: &str) -> bool {
-    let mut parts = path.split(['/', '\\']);
+/// Recognize a generated JDTLS session without treating ordinary project files as cached sources.
+pub fn in_decompiled_cache(path: &str) -> bool {
+    let mut parts = path.split(['/', '\\']).peekable();
     while let Some(part) = parts.next() {
-        if !is_cache_root_name(part, cache) {
+        if !is_cache_root_name(part, DECOMPILED_DIR) {
             continue;
         }
-        let mut tail = parts.clone();
-        let Some(first) = tail.next() else { continue };
-        let generated = match cache {
-            LIBRARY_SOURCES_DIR if first == ENTRY_CACHE => {
-                tail.next().is_some_and(is_digest) && tail.next().is_some_and(is_digest)
-            }
-            LIBRARY_SOURCES_DIR => is_digest(first),
-            DECOMPILED_DIR => {
-                let mut session = first.split('_');
-                session.next() == Some("session")
-                    && session.next().is_some_and(is_digest)
-                    && (0..3).all(|_| session.next().is_some_and(is_decimal))
-                    && session.next().is_none()
-            }
-            _ => false,
+        let Some(directory) = parts.peek() else {
+            continue;
         };
-        if generated {
+        let mut session = directory.split('_');
+        if session.next() == Some("session")
+            && session.next().is_some_and(is_digest)
+            && (0..3).all(|_| session.next().is_some_and(is_decimal))
+            && session.next().is_none()
+        {
             return true;
         }
     }
@@ -169,41 +120,29 @@ mod tests {
     #[test]
     fn recognizes_generated_layouts_without_reserving_project_names() {
         let hash = sha1_hex("example");
-        assert!(in_navigation_cache(
-            &format!(r"C:\Temp\intellij_library_sources-123\{ENTRY_CACHE}\{hash}\{hash}\A.java"),
-            LIBRARY_SOURCES_DIR
-        ));
-        assert!(in_navigation_cache(
-            &format!("/tmp/intellij_library_sources/{hash}/pkg/A.java"),
-            LIBRARY_SOURCES_DIR
-        ));
-        assert!(in_navigation_cache(
-            &format!("/tmp/jdtls_decompiled-p42-456/session_{hash}_42_456_1/uri_{hash}/A.java"),
-            DECOMPILED_DIR
-        ));
-        for cache in [LIBRARY_SOURCES_DIR, DECOMPILED_DIR] {
-            for path in [
-                format!("/work/{cache}"),
-                format!("/work/{cache}/src/A.java"),
-                format!(r"C:\work\{cache}-123\src\A.java"),
-            ] {
-                assert!(!in_navigation_cache(&path, cache), "{path}");
-            }
+        for path in [
+            format!("/tmp/{DECOMPILED_DIR}-p42-456/session_{hash}_42_456_1/uri_{hash}/A.java"),
+            format!(r"C:\Temp\{DECOMPILED_DIR}\session_{hash}_42_456_1\uri_{hash}\A.java"),
+        ] {
+            assert!(in_decompiled_cache(&path), "{path}");
+        }
+        for path in [
+            format!("/work/{DECOMPILED_DIR}"),
+            format!("/work/{DECOMPILED_DIR}/src/A.java"),
+            format!(r"C:\work\{DECOMPILED_DIR}-123\src\A.java"),
+        ] {
+            assert!(!in_decompiled_cache(&path), "{path}");
         }
     }
 
     #[test]
-    fn port_files_are_per_mode_and_fixed_length() {
+    fn port_files_have_a_stable_fixed_length_name() {
         let workspace = format!("/Users/test/{}", "a".repeat(200));
         let jdtls = JavaServer::Jdtls.port_file_name(&workspace);
         assert_eq!(jdtls.len(), 40);
         assert_eq!(
             jdtls,
             JavaServer::Jdtls.port_file_name(&format!("{workspace}/"))
-        );
-        assert_eq!(
-            JavaServer::Intellij.port_file_name(&workspace),
-            format!("{jdtls}-intellij")
         );
     }
 }

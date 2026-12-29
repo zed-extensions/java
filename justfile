@@ -3,18 +3,18 @@ ext_dir := if os() == "macos" { env("HOME") / "Library/Application Support/Zed/e
 exe := if os() == "windows" { ".exe" } else { "" }
 
 
-# Build both Java proxies in debug mode
+# Build the JDTLS proxy in debug mode
 proxy-build:
-    cargo build --target {{ native_target }} -p jdtls-proxy -p intellij-proxy
+    cargo build --target {{ native_target }} -p jdtls-proxy
 
-# Build both Java proxies in release mode
+# Build the JDTLS proxy in release mode
 proxy-release:
-    cargo build --release --target {{ native_target }} -p jdtls-proxy -p intellij-proxy
+    cargo build --release --target {{ native_target }} -p jdtls-proxy
 
-# Build both proxies and install to extension workdir for testing
+# Build the JDTLS proxy and install it to the extension workdir for testing
 proxy-install: proxy-release
     mkdir -p "{{ ext_dir }}/bin"
-    cp "target/{{ native_target }}/release/jdtls-proxy{{ exe }}" "target/{{ native_target }}/release/intellij-proxy{{ exe }}" "{{ ext_dir }}/bin/"
+    cp "target/{{ native_target }}/release/jdtls-proxy{{ exe }}" "{{ ext_dir }}/bin/"
     @echo "Installed to {{ ext_dir }}"
 
 # --- Core recipes ---

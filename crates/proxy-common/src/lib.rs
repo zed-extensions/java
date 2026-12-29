@@ -1,5 +1,5 @@
 //! Primitives shared by the Zed Java extension's native binaries
-//! (the JDTLS and IntelliJ proxies and the Gradle bridge):
+//! (the JDTLS proxy and the Gradle bridge).
 //!
 //! With the Tokio feature enabled, both binaries can use the buffered frame reader,
 //! ordered writer, request/reply routing, and platform process supervision.

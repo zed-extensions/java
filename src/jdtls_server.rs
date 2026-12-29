@@ -1,6 +1,5 @@
 use std::{collections::HashMap, env, path::PathBuf};
 
-use proxy_common::contract;
 use zed_extension_api::{
     self as zed, CodeLabel, CodeLabelSpan, LanguageServerId, Worktree,
     lsp::{Completion, CompletionKind, Symbol, SymbolKind},
@@ -19,7 +18,7 @@ use crate::{
     },
     language_server::LanguageServer,
     native_binary::NativeBinary,
-    util::{path_to_file_uri, path_to_string, refuse_cache_worktree},
+    util::{path_to_file_uri, path_to_string},
 };
 
 pub struct JdtlsServer {
@@ -86,9 +85,6 @@ impl LanguageServer for JdtlsServer {
         language_server_id: &LanguageServerId,
         worktree: &Worktree,
     ) -> zed::Result<zed::Command> {
-        // Its proxy keeps IntelliJ library sources from JDTLS anyway.
-        refuse_cache_worktree(worktree, &[contract::LIBRARY_SOURCES_DIR], "JDTLS")?;
-
         let current_dir =
             env::current_dir().map_err(|err| format!("Failed to get current directory: {err}"))?;
 

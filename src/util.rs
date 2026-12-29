@@ -460,25 +460,6 @@ pub fn path_to_file_uri(path: &str) -> String {
     proxy_common::uri::file_uri_from_path_string(path, !path.starts_with('/'))
 }
 
-/// Zed may open files from a proxy's navigation cache (any of `caches`) in
-/// their own single-file worktree; a server rooted there has no project.
-pub fn refuse_cache_worktree(
-    worktree: &Worktree,
-    caches: &[&str],
-    server: &str,
-) -> zed::Result<()> {
-    let root = worktree.root_path();
-    if caches
-        .iter()
-        .any(|cache| proxy_common::contract::in_navigation_cache(&root, cache))
-    {
-        return Err(format!(
-            "Not starting {server} for extracted library sources ({root})"
-        ));
-    }
-    Ok(())
-}
-
 /// Run an install step with the server showing "Downloading"; the status is
 /// cleared afterwards, whether the step succeeded or not.
 pub fn with_download_status<T>(
