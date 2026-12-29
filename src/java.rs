@@ -4,10 +4,6 @@ mod debugger;
 mod downloadable;
 mod gradle_ls;
 mod gradle_ls_server;
-mod intellij;
-mod intellij_config;
-mod intellij_debug;
-mod intellij_server;
 mod jdk;
 mod jdtls;
 mod jdtls_server;
@@ -18,7 +14,6 @@ mod test_debugger;
 mod test_support;
 mod util;
 
-use proxy_common::contract::{DebugTool, JavaServer};
 use std::str::FromStr;
 
 use zed_extension_api::{
@@ -31,8 +26,7 @@ use zed_extension_api::{
 };
 
 use crate::{
-    gradle_ls_server::GradleLsServer, intellij_server::IntellijServer, jdtls_server::JdtlsServer,
-    language_server::LanguageServer,
+    gradle_ls_server::GradleLsServer, jdtls_server::JdtlsServer, language_server::LanguageServer,
 };
 
 const DEBUG_ADAPTER_NAME: &str = "Java";
@@ -40,7 +34,6 @@ const DEBUG_ADAPTER_NAME: &str = "Java";
 struct Java {
     jdtls_server: JdtlsServer,
     gradle_ls_server: GradleLsServer,
-    intellij_server: IntellijServer,
 }
 
 impl Extension for Java {
@@ -51,7 +44,6 @@ impl Extension for Java {
         Self {
             jdtls_server: JdtlsServer::new(),
             gradle_ls_server: GradleLsServer::new(),
-            intellij_server: IntellijServer::new(),
         }
     }
 
@@ -65,7 +57,6 @@ impl Extension for Java {
             GradleLsServer::SERVER_ID => {
                 self.gradle_ls_server.command(language_server_id, worktree)
             }
-            IntellijServer::SERVER_ID => self.intellij_server.command(language_server_id, worktree),
             id => Err(format!("Unknown language server: {id}")),
         }
     }
@@ -81,9 +72,6 @@ impl Extension for Java {
                 .initialization_options(language_server_id, worktree),
             GradleLsServer::SERVER_ID => self
                 .gradle_ls_server
-                .initialization_options(language_server_id, worktree),
-            IntellijServer::SERVER_ID => self
-                .intellij_server
                 .initialization_options(language_server_id, worktree),
             _ => Ok(None),
         }
@@ -101,9 +89,6 @@ impl Extension for Java {
             GradleLsServer::SERVER_ID => self
                 .gradle_ls_server
                 .workspace_configuration(language_server_id, worktree),
-            IntellijServer::SERVER_ID => self
-                .intellij_server
-                .workspace_configuration(language_server_id, worktree),
             _ => Ok(None),
         }
     }
@@ -119,9 +104,6 @@ impl Extension for Java {
                 .label_for_completion(language_server_id, completion),
             GradleLsServer::SERVER_ID => self
                 .gradle_ls_server
-                .label_for_completion(language_server_id, completion),
-            IntellijServer::SERVER_ID => self
-                .intellij_server
                 .label_for_completion(language_server_id, completion),
             _ => None,
         }
@@ -157,14 +139,6 @@ impl Extension for Java {
         let config = Value::from_str(&config.config)
             .map_err(|err| format!("Invalid JSON configuration: {err}"))?;
         let request = request_kind(&adapter_name, &config)?;
-        let tool = config
-            .get("tool")
-            .map(|value| serde_json::from_value::<DebugTool>(value.clone()))
-            .transpose()
-            .map_err(|e| format!("Invalid Java debug tool: {e}"))?;
-        if lsp::debug_server(&workspace, tool)? == JavaServer::Intellij {
-            return intellij_dap_binary(config, request, workspace, tool.unwrap_or_default());
-        }
         let debugger = self
             .jdtls_server
             .worktree_debugger(&workspace)
@@ -221,6 +195,9 @@ fn request_kind(
     adapter_name: &str,
     config: &Value,
 ) -> Result<StartDebuggingRequestArgumentsRequest, String> {
+    if config.get("tool").is_some() {
+        return Err("The Java debugger uses JDTLS. Remove the unsupported `tool` setting to use this configuration.".into());
+    }
     match config.get("request") {
         Some(launch) if launch == "launch" => Ok(StartDebuggingRequestArgumentsRequest::Launch),
         Some(attach) if attach == "attach" => Ok(StartDebuggingRequestArgumentsRequest::Attach),
@@ -231,25 +208,6 @@ fn request_kind(
             "Missing required `request` field in {adapter_name} debug adapter configuration"
         )),
     }
-}
-
-/// Zed connects to the IntelliJ proxy's relay for the selected launcher.
-fn intellij_dap_binary(
-    config: Value,
-    request: StartDebuggingRequestArgumentsRequest,
-    workspace: String,
-    tool: DebugTool,
-) -> zed::Result<DebugAdapterBinary, String> {
-    let config = intellij_debug::resolve_gutter_test(config, &workspace)?;
-    let configuration = intellij_debug::prepare_config(
-        config,
-        &workspace,
-        tool,
-        request,
-        zed::current_platform().0,
-    )?;
-    let connection = intellij_debug::start_session(&workspace, tool)?;
-    tcp_dap_binary(workspace, request, configuration.to_string(), connection)
 }
 
 /// A debug adapter Zed reaches over TCP (the language server hosts it), so
@@ -273,7 +231,6 @@ fn tcp_dap_binary(
     })
 }
 
-/// Backend selection waits for get_dap_binary, where Zed supplies the worktree.
 fn java_scenario(config: zed::DebugConfig) -> zed::DebugScenario {
     let (label, debug_config) = match config.request {
         zed::DebugRequest::Attach(attach) => {
@@ -319,6 +276,15 @@ register_extension!(Java);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_tool_cannot_silently_launch_the_default_debugger() {
+        for request in ["launch", "attach"] {
+            let result = request_kind("Java", &json!({ "request": request, "tool": "gradle" }));
+            assert!(result.unwrap_err().contains("unsupported `tool`"));
+            assert!(request_kind("Java", &json!({ "request": request })).is_ok());
+        }
+    }
 
     #[test]
     fn new_java_sessions_keep_the_attach_target_until_the_worktree_is_known() {

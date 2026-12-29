@@ -1,7 +1,6 @@
 //! Per-user directories under the system temp dir.
 //!
-//! The navigation caches (IntelliJ library sources, JDTLS decompiled classes)
-//! live in temp so the OS cleans them up (macOS deletes unused `$TMPDIR`
+//! The decompiled-class cache lives in temp so the OS cleans them up (macOS deletes unused `$TMPDIR`
 //! items after ~3 days, Linux clears `/tmp` at boot or via systemd-tmpfiles,
 //! Windows Storage Sense cleans `%TEMP%`). macOS and Windows temp dirs are
 //! already per user; Linux `/tmp` is shared, so on Unix the directory name

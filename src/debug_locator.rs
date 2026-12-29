@@ -40,7 +40,6 @@ impl JavaRunnable {
                 let mut target = json!({
                     "file": "$ZED_FILE",
                     "className": "$ZED_CUSTOM_java_class_name",
-                    "row": "$ZED_ROW",
                     "outerClass": "${ZED_CUSTOM_java_outer_class_name:}",
                     "packageName": "${ZED_CUSTOM_java_package_name:}",
                 });
@@ -215,7 +214,6 @@ mod tests {
             let scenario = create_scenario(task.clone(), "Debug test".into(), "Java").unwrap();
             let config: Value = from_str(&scenario.config).unwrap();
             assert_eq!(config["testTarget"]["file"], "$ZED_FILE");
-            assert_eq!(config["testTarget"]["row"], "$ZED_ROW");
             assert_eq!(
                 config["testTarget"]["className"],
                 "$ZED_CUSTOM_java_class_name"

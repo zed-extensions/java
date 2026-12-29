@@ -10,17 +10,13 @@ use crate::util::{
 const GITHUB_REPO: &str = "zed-extensions/java";
 
 /// A native helper binary published with each extension release
-/// (`jdtls-proxy`, `intellij-proxy`, `gradle-lsp-bridge`): an explicit setting wins, then a
+/// (`jdtls-proxy`, `gradle-lsp-bridge`): an explicit setting wins, then a
 /// local copy matching the release, else the release asset is downloaded.
 pub struct NativeBinary {
     name: &'static str,
 }
 
 impl NativeBinary {
-    pub const INTELLIJ_PROXY: Self = Self {
-        name: "intellij-proxy",
-    };
-
     pub const JDTLS_PROXY: Self = Self {
         name: "jdtls-proxy",
     };

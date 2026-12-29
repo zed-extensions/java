@@ -18,16 +18,12 @@ fn timeout_for(request: &ProxyRequest) -> Duration {
         return DEFAULT_TIMEOUT;
     }
     match request.params["command"].as_str() {
-        Some("java.project.getAll" | "start_debug_server" | "intellij.jvm.discoverTestsInFile") => {
-            STARTUP_TIMEOUT
-        }
+        Some("java.project.getAll") => STARTUP_TIMEOUT,
         Some(
             "vscode.java.buildWorkspace"
             | "java.reloadBundles"
             | "vscode.java.test.findTestTypesAndMethods"
-            | "vscode.java.test.junit.argument"
-            | "intellij.build"
-            | "intellij.jvm.resolveTestLaunch",
+            | "vscode.java.test.junit.argument",
         ) => BUILD_TIMEOUT,
         _ => DEFAULT_TIMEOUT,
     }

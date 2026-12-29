@@ -31,7 +31,6 @@ members = [
   "crates/gradle-bridge",
   "crates/proxy",
   "crates/java-proxy",
-  "crates/intellij-proxy",
   "crates/proxy-common",
 ]
 default-members = ["."]
