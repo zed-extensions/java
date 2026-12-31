@@ -50,6 +50,8 @@ jobs:
       - name: Build release binaries
         env:
           CARGO_PROFILE_RELEASE_STRIP: symbols
+          CARGO_PROFILE_RELEASE_LTO: fat
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
           # The Apple linker signs arm64 by default. Also sign Intel releases at link time.
           CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS: -C link-arg=-Wl,-adhoc_codesign
         run: cargo build --locked --release --target ${{ matrix.target }} -p jdtls-proxy -p gradle-lsp-bridge
