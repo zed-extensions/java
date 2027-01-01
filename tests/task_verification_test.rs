@@ -713,7 +713,7 @@ fn test_no_build_tool_command_logic() {
 fn test_clear_cache_task_only_removes_default_jdtls_directories() {
     let project = TestProject::new("clear_jdtls_cache", "none", None);
     let default_cache = project.temp_dir.join("default-cache");
-    let default_jdtls = default_cache.join("jdtls-default");
+    let default_jdtls = default_cache.join("jdtls").join("jdtls-default");
     let unrelated = default_cache.join("unrelated");
     let custom_jdtls = project.temp_dir.join("custom-cache").join("jdtls-custom");
     fs::create_dir_all(&default_jdtls).unwrap();
