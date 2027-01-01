@@ -1,6 +1,6 @@
 id = "java"
 name = "Java"
-version = "6.8.31"
+version = "6.8.32"
 schema_version = 1
 authors = [
     "Java Extension Contributors",
