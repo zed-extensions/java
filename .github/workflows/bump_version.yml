@@ -11,10 +11,11 @@ on:
     paths-ignore:
     - .github/**
   workflow_dispatch: {}
+permissions: {}
 jobs:
   determine_bump_type:
     if: (github.repository_owner == 'zed-industries' || github.repository_owner == 'zed-extensions')
-    runs-on: namespace-profile-2x4-ubuntu-2404
+    runs-on: namespace-profile-zed-small-uncached
     permissions: {}
     steps:
     - id: get-bump-type
@@ -46,7 +47,7 @@ jobs:
       contents: write
       issues: write
       pull-requests: write
-    uses: zed-industries/zed/.github/workflows/extension_bump.yml@3f5705b98542f597d5ffe4d984636c7e0c68fa11
+    uses: zed-industries/zed/.github/workflows/extension_bump.yml@c9d6447b5ef5485e753e6dcce54ecea91f43e505
     secrets:
       app-id: ${{ secrets.ZED_ZIPPY_APP_ID }}
       app-secret: ${{ secrets.ZED_ZIPPY_APP_PRIVATE_KEY }}
